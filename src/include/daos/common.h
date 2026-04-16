@@ -1063,7 +1063,7 @@ daos_recx_can_merge(daos_recx_t *src, daos_recx_t *dst)
  * inline in the request/reply. Otherwise, a RDMA transfer will be used.
  * Based on RPC size above and reserve 1KiB for RPC fields and cart/HG headers.
  */
-#define DAOS_BULK_LIMIT	(DAOS_RPC_SIZE - 1024) /* Reserve 1KiB for headers */
+#define DAOS_BULK_LIMIT (4096)
 
 crt_init_options_t *daos_crt_init_opt_get(bool server, int crt_nr);
 
