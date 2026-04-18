@@ -119,6 +119,7 @@ def scons():
     SConscript('dtx/SConscript')
     SConscript('object/SConscript')
     SConscript('rebuild/SConscript')
+    SConscript('agg_sidecar/SConscript')
     SConscript('security/SConscript')
     SConscript('pipeline/SConscript')
 

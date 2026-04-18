@@ -56,7 +56,8 @@
 	X(DAOS_DTX_MODULE, 10)    /** DTX */                                                       \
 	X(DAOS_PIPELINE_MODULE, 11)                                                                \
 	X(DAOS_CHK_MODULE, 12)  /** check */                                                       \
-	X(DAOS_NR_MODULE, 13)  /** number of defined modules */                                    \
+	X(DAOS_AGG_SIDECAR_MODULE, 13) /** aggregation sidecar (local fast-path) */                                                       \
+	X(DAOS_NR_MODULE, 14)  /** number of defined modules */                                    \
 	X(DAOS_MAX_MODULE, 64) /** Size of uint64_t see dmg profile */
 
 enum daos_module_id {

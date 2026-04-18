@@ -1,0 +1,24 @@
+"""Build agg_sidecar library"""
+
+
+def scons():
+    """Execute build"""
+    Import("env", "prereqs")
+
+    env.AppendUnique(LIBPATH=[Dir(".")])
+
+    if not prereqs.server_requested():
+        return
+
+    denv = env.Clone()
+
+    denv.require("argobots")
+
+    agg_sidecar = denv.d_library("agg_sidecar",
+                                 ["srv.c"],
+                                 install_off="../..")
+    denv.Install("$PREFIX/lib64/daos_srv", agg_sidecar)
+
+
+if __name__ == "SCons.Script":
+    scons()
