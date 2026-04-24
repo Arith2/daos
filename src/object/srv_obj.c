@@ -3090,6 +3090,7 @@ nixl_agg_hashoid_hi(uint32_t T, uint32_t IOD, uint32_t BS)
 
 #define AGG_MAX_TGTS             16
 #define AGG_MAX_CHUNKS_PER_TGT  256
+#define AGG_TGT_IODEPTH           8   /* in-flight fetches per target */
 
 struct agg_tgt_bucket {
     uint32_t chunk_idx[AGG_MAX_CHUNKS_PER_TGT];
@@ -3112,27 +3113,36 @@ struct agg_tgt_worker_arg {
     int                     rc;
 };
 
+/* Per-xstream sub-worker state: shares container handle + pulls chunks
+ * from a bucket-scoped atomic-ish counter. */
+struct agg_subworker_ctx {
+    struct agg_tgt_worker_arg *ta;
+    struct ds_cont_child      *cont;
+    ABT_mutex                  idx_mtx;
+    uint32_t                   next_idx;
+    int                        agg_rc;
+};
+
 static void
-agg_tgt_worker_ult(void *arg)
+agg_subworker_ult(void *arg)
 {
-    struct agg_tgt_worker_arg *ta = (struct agg_tgt_worker_arg *)arg;
-    struct ds_cont_child      *cont = NULL;
-    int                        rc;
+    struct agg_subworker_ctx  *w  = (struct agg_subworker_ctx *)arg;
+    struct agg_tgt_worker_arg *ta = w->ta;
 
-    rc = ds_cont_child_lookup(ta->pool_uuid, ta->cont_uuid, &cont);
-    if (rc != 0 || cont == NULL) {
-        D_ERROR("agg: ds_cont_child_lookup rc=%d cont=%p\n", rc, cont);
-        ta->rc = rc ? rc : -DER_NONEXIST;
-        return;
-    }
+    for (;;) {
+        uint32_t k;
+        ABT_mutex_lock(w->idx_mtx);
+        k = w->next_idx++;
+        ABT_mutex_unlock(w->idx_mtx);
+        if (k >= ta->bucket->n)
+            return;
 
-    for (uint32_t k = 0; k < ta->bucket->n; k++) {
-        uint32_t        i        = ta->bucket->chunk_idx[k];
+        uint32_t        i         = ta->bucket->chunk_idx[k];
         daos_unit_oid_t chunk_oid = ta->base_oid;
-        chunk_oid.id_pub.lo      = ta->base_lo + i;
-        chunk_oid.id_pub.hi      = ta->chunk_hi;
-        chunk_oid.id_shard       = ta->bucket->shard[k];
-        chunk_oid.id_layout_ver  = ta->layout_ver;
+        chunk_oid.id_pub.lo       = ta->base_lo + i;
+        chunk_oid.id_pub.hi       = ta->chunk_hi;
+        chunk_oid.id_shard        = ta->bucket->shard[k];
+        chunk_oid.id_layout_ver   = ta->layout_ver;
 
         daos_recx_t recx = { .rx_idx = 0, .rx_nr = ta->chunk_bs };
         daos_iod_t  iod  = { 0 };
@@ -3146,18 +3156,64 @@ agg_tgt_worker_ult(void *arg)
         d_iov_set(&iov, ta->agg_buf + (size_t)i * ta->chunk_bs, ta->chunk_bs);
         d_sg_list_t sgl = { .sg_nr = 1, .sg_iovs = &iov };
 
-        rc = vos_obj_fetch(cont->sc_hdl, chunk_oid, DAOS_EPOCH_MAX, 0,
-                           ta->dkey_p, 1, &iod, &sgl);
+        int rc = vos_obj_fetch(w->cont->sc_hdl, chunk_oid, DAOS_EPOCH_MAX,
+                               0, ta->dkey_p, 1, &iod, &sgl);
         if (rc != 0) {
             D_ERROR("agg: vos_obj_fetch chunk[%u] oid=%016lx.%016lx "
                     "shard=%u rc=%d\n", i, chunk_oid.id_pub.hi,
                     chunk_oid.id_pub.lo, chunk_oid.id_shard, rc);
-            ta->rc = rc;
-            goto out;
+            ABT_mutex_lock(w->idx_mtx);
+            if (w->agg_rc == 0) w->agg_rc = rc;
+            ABT_mutex_unlock(w->idx_mtx);
+            return;
         }
     }
+}
 
-out:
+static void
+agg_tgt_worker_ult(void *arg)
+{
+    struct agg_tgt_worker_arg *ta   = (struct agg_tgt_worker_arg *)arg;
+    struct ds_cont_child      *cont = NULL;
+    int                        rc;
+
+    rc = ds_cont_child_lookup(ta->pool_uuid, ta->cont_uuid, &cont);
+    if (rc != 0 || cont == NULL) {
+        D_ERROR("agg: ds_cont_child_lookup rc=%d cont=%p\n", rc, cont);
+        ta->rc = rc ? rc : -DER_NONEXIST;
+        return;
+    }
+
+    struct agg_subworker_ctx sub = { 0 };
+    sub.ta   = ta;
+    sub.cont = cont;
+    ABT_mutex_create(&sub.idx_mtx);
+
+    int nsub = AGG_TGT_IODEPTH;
+    if ((uint32_t)nsub > ta->bucket->n)
+        nsub = (int)ta->bucket->n;
+
+    ABT_thread subs[AGG_TGT_IODEPTH];
+    for (int _i = 0; _i < AGG_TGT_IODEPTH; _i++) subs[_i] = ABT_THREAD_NULL;
+    int        nspawned = 0;
+    for (int s = 0; s < nsub; s++) {
+        int srctmp = dss_ult_create(agg_subworker_ult, &sub, DSS_XS_SELF,
+                                    0, 0, &subs[s]);
+        if (srctmp != 0) {
+            D_ERROR("agg: sub-ULT spawn rc=%d (tgt=%d)\n", srctmp, s);
+            if (sub.agg_rc == 0) sub.agg_rc = srctmp;
+            break;
+        }
+        nspawned++;
+    }
+    for (int s = 0; s < nspawned; s++) {
+        ABT_thread_join(subs[s]);
+        ABT_thread_free(&subs[s]);
+    }
+    ABT_mutex_free(&sub.idx_mtx);
+    if (sub.agg_rc != 0)
+        ta->rc = sub.agg_rc;
+
     ds_cont_child_put(cont);
 }
 
