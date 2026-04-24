@@ -3076,6 +3076,100 @@ nixl_agg_hashoid_hi(uint32_t T, uint32_t IOD, uint32_t BS)
  * pipelining, one big malloc. Good enough to validate the wire design
  * end-to-end before optimising.
  */
+#include <abt.h>
+
+#define AGG_WORKERS 32
+
+struct agg_work_ctx {
+    crt_rpc_t              *rpc;
+    struct obj_io_context  *ioc;
+    daos_unit_oid_t         base_oid;  /* orw->orw_oid as a template */
+    uint64_t                chunk_hi;
+    uint64_t                base_lo;
+    uint32_t                chunk_count;
+    uint32_t                chunk_bs;
+    daos_key_t             *dkey_p;
+    daos_iod_t             *src_iod;
+    crt_bulk_t             *remote_bulks;
+    ABT_mutex               rc_mtx;
+    int                     agg_rc;   /* first non-zero rc across workers */
+    /* Lamport-style counter fetched-and-incremented per worker iteration.
+     * ABT is cooperative, so plain increment under ABT_mutex is fine and
+     * avoids a C11 atomic dependency we\'d have to add to the engine
+     * translation unit. */
+    ABT_mutex               next_mtx;
+    uint32_t                next_idx;
+};
+
+static uint32_t
+agg_next(struct agg_work_ctx *w)
+{
+    uint32_t i;
+    ABT_mutex_lock(w->next_mtx);
+    i = w->next_idx++;
+    ABT_mutex_unlock(w->next_mtx);
+    return i;
+}
+
+static void
+agg_worker_ult(void *arg)
+{
+    struct agg_work_ctx *w = (struct agg_work_ctx *)arg;
+    for (;;) {
+        uint32_t i = agg_next(w);
+        if (i >= w->chunk_count)
+            break;
+
+        /* Per-chunk OID: inherit id_shard + id_layout_ver from base; only
+         * the 128-bit id_pub changes. */
+        daos_unit_oid_t chunk_oid = w->base_oid;
+        chunk_oid.id_pub.lo = w->base_lo + i;
+        chunk_oid.id_pub.hi = w->chunk_hi;
+
+        daos_recx_t recx = { .rx_idx = 0, .rx_nr = w->chunk_bs };
+        daos_iod_t  iod  = { 0 };
+        iod.iod_name  = w->src_iod->iod_name;
+        iod.iod_type  = DAOS_IOD_ARRAY;
+        iod.iod_size  = 1;
+        iod.iod_nr    = 1;
+        iod.iod_recxs = &recx;
+
+        daos_handle_t ioh = DAOS_HDL_INVAL;
+        int rc = vos_fetch_begin(w->ioc->ioc_vos_coh, chunk_oid,
+                                 DAOS_EPOCH_MAX, w->dkey_p, 1, &iod,
+                                 0, NULL, &ioh, NULL);
+        if (rc != 0)
+            goto record;
+
+        struct bio_desc *biod = vos_ioh2desc(ioh);
+        rc = bio_iod_prep(biod, BIO_CHK_TYPE_IO, w->rpc->cr_ctx,
+                          CRT_BULK_RW);
+        if (rc != 0) {
+            vos_fetch_end(ioh, NULL, rc);
+            goto record;
+        }
+
+        uint64_t remote_off = (uint64_t)i * (uint64_t)w->chunk_bs;
+        /* SYNC bulk transfer: yields this ULT on the internal eventual;
+         * sibling ULTs run meanwhile, so K chunks are in flight at once. */
+        rc = obj_bulk_transfer(w->rpc, CRT_BULK_PUT, false,
+                               w->remote_bulks, &remote_off, NULL,
+                               ioh, NULL, 1, 1, NULL);
+        int prc = bio_iod_post(biod, rc);
+        int erc = vos_fetch_end(ioh, NULL, rc);
+        if (rc == 0) rc = prc;
+        if (rc == 0) rc = erc;
+
+record:
+        if (rc != 0) {
+            ABT_mutex_lock(w->rc_mtx);
+            if (w->agg_rc == 0)
+                w->agg_rc = rc;
+            ABT_mutex_unlock(w->rc_mtx);
+        }
+    }
+}
+
 static void
 ds_obj_rw_aggregate(crt_rpc_t *rpc, uint64_t agg_p1, uint64_t agg_p2)
 {
@@ -3124,116 +3218,61 @@ ds_obj_rw_aggregate(crt_rpc_t *rpc, uint64_t agg_p1, uint64_t agg_p2)
 
     DAOS_US("agg_fetch_begin", 0, base_lo, (uint64_t)chunk_count);
     DAOS_US("agg_fetch_end", 0, base_lo, 0);
-    /* Three-phase pipeline to let the HCA work on multiple bulks in
-     * flight concurrently: (1) vos_fetch_begin + bio_iod_prep + ASYNC
-     * obj_bulk_transfer for every chunk, (2) wait once on a shared
-     * obj_bulk_args eventual, (3) bio_iod_post + vos_fetch_end per
-     * chunk. Mirrors the internal loop in obj_bulk_transfer itself,
-     * which passes the same eventual through bulk_cp back to the
-     * scheduler. */
-    daos_handle_t       *iohs  = NULL;
-    struct bio_desc    **biods = NULL;
-    uint64_t            *offs  = NULL;
-    struct obj_bulk_args bulk_arg = { 0 };
-
-    D_ALLOC_ARRAY(iohs,  chunk_count);
-    D_ALLOC_ARRAY(biods, chunk_count);
-    D_ALLOC_ARRAY(offs,  chunk_count);
-    if (iohs == NULL || biods == NULL || offs == NULL) {
-        rc = -DER_NOMEM;
-        goto agg_cleanup_arrays;
-    }
-    for (uint32_t i = 0; i < chunk_count; i++)
-        iohs[i] = DAOS_HDL_INVAL;
-
+    /* Opt3: spawn K ULT workers; each pulls chunks from a shared
+     * counter and runs the full vos_fetch_begin + bio_iod_prep +
+     * SYNC obj_bulk_transfer + bio_iod_post + vos_fetch_end chain.
+     * ULT yields on the internal bulk eventual, letting siblings
+     * run → K chunks in flight at the HCA / VOS at any moment. */
     {
-        int abrc = ABT_eventual_create(sizeof(int), &bulk_arg.eventual);
-        if (abrc != 0) { rc = dss_abterr2der(abrc); goto agg_cleanup_arrays; }
-    }
-    bulk_arg.inited = true;
-    /* +1 so the last-in-flight decrement happens after we\'re done
-     * issuing all N bulks. Mirrors the hold-release pattern in
-     * obj_bulk_transfer itself. */
-    bulk_arg.bulks_inflight = 1;
+        struct agg_work_ctx w = { 0 };
+        ABT_thread          workers[AGG_WORKERS];
+        int                 nspawned = 0;
 
-    for (uint32_t i = 0; i < chunk_count; i++) {
-        /* Inherit id_shard + id_layout_ver + id_padding from the RPC\'s
-         * OID so vos_oi_find\'s 24-byte dbtree_fetch matches. */
-        daos_unit_oid_t chunk_oid = orw->orw_oid;
-        chunk_oid.id_pub.lo = base_lo + i;
-        chunk_oid.id_pub.hi = chunk_hi;
+        w.rpc          = rpc;
+        w.ioc          = &ioc;
+        w.base_oid     = orw->orw_oid;
+        w.chunk_hi     = chunk_hi;
+        w.base_lo      = base_lo;
+        w.chunk_count  = chunk_count;
+        w.chunk_bs     = chunk_bs;
+        w.dkey_p       = &orw->orw_dkey;
+        w.src_iod      = orw->orw_iod_array.oia_iods;
+        w.remote_bulks = orw->orw_bulks.ca_arrays;
+        w.agg_rc       = 0;
+        w.next_idx     = 0;
+        ABT_mutex_create(&w.rc_mtx);
+        ABT_mutex_create(&w.next_mtx);
 
-        daos_key_t *dkey_p  = &orw->orw_dkey;
-        daos_iod_t *src_iod = orw->orw_iod_array.oia_iods;
-        daos_recx_t recx    = { .rx_idx = 0, .rx_nr = chunk_bs };
-        daos_iod_t  iod     = { 0 };
-        iod.iod_name  = src_iod->iod_name;
-        iod.iod_type  = DAOS_IOD_ARRAY;
-        iod.iod_size  = 1;
-        iod.iod_nr    = 1;
-        iod.iod_recxs = &recx;
+        DAOS_US("agg_fetch_end", 0, base_lo, 0);
 
-        rc = vos_fetch_begin(ioc.ioc_vos_coh, chunk_oid, DAOS_EPOCH_MAX,
-                             dkey_p, 1, &iod, 0, NULL, &iohs[i], NULL);
-        if (rc != 0) {
-            D_ERROR("agg: vos_fetch_begin chunk %u rc=%d\n", i, rc);
-            goto agg_wait_and_cleanup;
+        /* Clamp worker count to chunk count — no benefit spawning more
+         * ULTs than chunks, and spawning/joining N empty ULTs is pure
+         * overhead at small aggregate sizes. */
+        int nworkers = AGG_WORKERS;
+        if ((uint32_t)nworkers > chunk_count)
+            nworkers = (int)chunk_count;
+
+        for (int k = 0; k < nworkers; k++) {
+            rc = dss_ult_create(agg_worker_ult, &w, DSS_XS_SELF, 0, 0,
+                                &workers[k]);
+            if (rc != 0) {
+                D_ERROR("agg: dss_ult_create worker %d rc=%d\n", k, rc);
+                break;
+            }
+            nspawned++;
         }
-        biods[i] = vos_ioh2desc(iohs[i]);
-        rc = bio_iod_prep(biods[i], BIO_CHK_TYPE_IO, rpc->cr_ctx, CRT_BULK_RW);
-        if (rc != 0) {
-            D_ERROR("agg: bio_iod_prep chunk %u rc=%d\n", i, rc);
-            biods[i] = NULL;
-            goto agg_wait_and_cleanup;
-        }
+        for (int k = 0; k < nspawned; k++)
+            ABT_thread_join(workers[k]);
 
-        offs[i] = (uint64_t)i * (uint64_t)chunk_bs;
-        /* ASYNC: obj_bulk_transfer returns after posting all per-iov
-         * crt_bulk_transfer() calls; completion is signaled on
-         * bulk_arg.eventual once bulks_inflight hits 0. */
-        rc = obj_bulk_transfer(rpc, CRT_BULK_PUT, false,
-                               orw->orw_bulks.ca_arrays, &offs[i], NULL,
-                               iohs[i], NULL, 1, 1, &bulk_arg);
-        if (rc != 0) {
-            D_ERROR("agg: obj_bulk_transfer chunk %u rc=%d\n", i, rc);
-            goto agg_wait_and_cleanup;
-        }
+        if (rc == 0 || rc == -DER_SUCCESS)
+            rc = w.agg_rc;
+        ABT_mutex_free(&w.rc_mtx);
+        ABT_mutex_free(&w.next_mtx);
+        DAOS_US("agg_bulk_end", 0, base_lo, (uint64_t)rc);
     }
 
-agg_wait_and_cleanup:
-    {
-        /* Release our +1 hold. If issuance failed partway through,
-         * inflight is already small; if full success, this is the last
-         * decrement. Either way, the eventual fires exactly once. */
-        int drop_rc = rc;
-        if (--bulk_arg.bulks_inflight == 0)
-            ABT_eventual_set(bulk_arg.eventual, &drop_rc, sizeof(drop_rc));
-        int *status = NULL;
-        ABT_eventual_wait(bulk_arg.eventual, (void **)&status);
-        if (rc == 0 && status != NULL)
-            rc = *status;
-    }
-    ABT_eventual_free(&bulk_arg.eventual);
+/* agg_cleanup_arrays removed: opt3 has no heap arrays to free */
 
-    /* Per-chunk teardown, now that all bulks have completed. */
-    for (uint32_t i = 0; i < chunk_count; i++) {
-        if (biods[i] != NULL) {
-            int prc = bio_iod_post(biods[i], rc);
-            if (prc != 0 && rc == 0)
-                rc = prc;
-        }
-        if (daos_handle_is_valid(iohs[i])) {
-            int erc = vos_fetch_end(iohs[i], NULL, rc);
-            if (erc != 0 && rc == 0)
-                rc = erc;
-        }
-    }
-    DAOS_US("agg_bulk_end", 0, base_lo, (uint64_t)rc);
-
-agg_cleanup_arrays:
-    if (offs  != NULL) D_FREE(offs);
-    if (biods != NULL) D_FREE(biods);
-    if (iohs  != NULL) D_FREE(iohs);
 
 cleanup:
     if (ioc_inited)
