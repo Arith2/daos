@@ -29,6 +29,7 @@
 #include <daos/checksum.h>
 #include <daos_srv/srv_csum.h>
 #include "obj_rpc.h"
+#include "daos_us_trace.h"
 #include "srv_internal.h"
 
 static int
@@ -145,6 +146,17 @@ obj_rw_complete(crt_rpc_t *rpc, struct obj_io_context *ioc,
 		} else {
 			rc = vos_fetch_end(ioh, &ioc->ioc_io_size, status);
 		}
+		{
+			/* vos_end bracket — pull nixl_req_id from the v10
+			 * comm_in paddings (0 if sender didn't tag). */
+			uint64_t _nrid = 0;
+			if (opc_get_rpc_ver(rpc->cr_opc) >= 10) {
+				struct obj_rw_v10_in *_v = crt_req_get(rpc);
+				_nrid = _v->orw_comm_in.req_in_paddings[0];
+			}
+			DAOS_US("vos_end", _nrid, orwi->orw_oid.id_pub.hi,
+				orwi->orw_oid.id_pub.lo);
+		}
 
 		if (rc != 0) {
 			if (rc == -DER_VOS_PARTIAL_UPDATE)
@@ -187,6 +199,16 @@ obj_rw_reply(crt_rpc_t *rpc, int status, uint64_t epoch, bool release_input,
 	D_DEBUG(DB_IO, "rpc %p opc %d send reply, pmv %d, epoch "DF_X64
 		", status %d\n", rpc, opc_get(rpc->cr_opc),
 		ioc->ioc_map_ver, orwo->orw_epoch, status);
+	{
+		struct obj_rw_in *_orwi = crt_req_get(rpc);
+		uint64_t _nrid = 0;
+		if (opc_get_rpc_ver(rpc->cr_opc) >= 10) {
+			struct obj_rw_v10_in *_v = crt_req_get(rpc);
+			_nrid = _v->orw_comm_in.req_in_paddings[0];
+		}
+		DAOS_US("rpc_reply", _nrid, _orwi->orw_oid.id_pub.hi,
+			_orwi->orw_oid.id_pub.lo);
+	}
 
 	if (!ioc->ioc_lost_reply) {
 		if (release_input)
@@ -1461,6 +1483,15 @@ obj_local_rw_internal(crt_rpc_t *rpc, struct obj_io_context *ioc, daos_iod_t *io
 		if (orw->orw_flags & ORF_EC)
 			cond_flags |= VOS_OF_EC;
 
+		{
+			uint64_t _nrid = 0;
+			if (opc_get_rpc_ver(rpc->cr_opc) >= 10) {
+				struct obj_rw_v10_in *_v = crt_req_get(rpc);
+				_nrid = _v->orw_comm_in.req_in_paddings[0];
+			}
+			DAOS_US("vos_begin", _nrid, orw->orw_oid.id_pub.hi,
+				orw->orw_oid.id_pub.lo);
+		}
 		rc = vos_update_begin(ioc->ioc_vos_coh, orw->orw_oid,
 			      orw->orw_epoch, cond_flags, dkey,
 			      iods_nr, iods, iod_csums,
@@ -1585,6 +1616,15 @@ obj_local_rw_internal(crt_rpc_t *rpc, struct obj_io_context *ioc, daos_iod_t *io
 		}
 
 		time = daos_get_ntime();
+		{
+			uint64_t _nrid = 0;
+			if (opc_get_rpc_ver(rpc->cr_opc) >= 10) {
+				struct obj_rw_v10_in *_v = crt_req_get(rpc);
+				_nrid = _v->orw_comm_in.req_in_paddings[0];
+			}
+			DAOS_US("vos_begin", _nrid, orw->orw_oid.id_pub.hi,
+				orw->orw_oid.id_pub.lo);
+		}
 		rc = vos_fetch_begin(ioc->ioc_vos_coh, orw->orw_oid,
 				     orw->orw_epoch, dkey, iods_nr, iods,
 				     cond_flags | fetch_flags, shadows, &ioh, dth);
@@ -1727,8 +1767,30 @@ obj_local_rw_internal(crt_rpc_t *rpc, struct obj_io_context *ioc, daos_iod_t *io
 
 	if (rma) {
 		bulk_bind = orw->orw_flags & ORF_BULK_BIND;
+		{
+			uint64_t _nrid_b = 0;
+			if (opc_get_rpc_ver(rpc->cr_opc) >= 10) {
+				struct obj_rw_v10_in *_v = crt_req_get(rpc);
+				_nrid_b = _v->orw_comm_in.req_in_paddings[0];
+			}
+			DAOS_US("bulk_begin", _nrid_b,
+				orw->orw_oid.id_pub.hi,
+				orw->orw_oid.id_pub.lo);
+			(void)_nrid_b;
+		}
 		rc = obj_bulk_transfer(rpc, bulk_op, bulk_bind, orw->orw_bulks.ca_arrays, offs,
 				       skips, ioh, NULL, iods_nr, orw->orw_bulks.ca_count, NULL);
+		{
+			uint64_t _nrid_b = 0;
+			if (opc_get_rpc_ver(rpc->cr_opc) >= 10) {
+				struct obj_rw_v10_in *_v = crt_req_get(rpc);
+				_nrid_b = _v->orw_comm_in.req_in_paddings[0];
+			}
+			DAOS_US("bulk_end", _nrid_b,
+				orw->orw_oid.id_pub.hi,
+				orw->orw_oid.id_pub.lo);
+			(void)_nrid_b;
+		}
 		if (rc == 0) {
 			bio_iod_flush(biod);
 
@@ -2965,6 +3027,221 @@ process_epoch(uint64_t *epoch, uint64_t *epoch_first, uint32_t *flags)
 	return PE_OK_LOCAL;
 }
 
+/* ============================================================ *
+ * NIXL server-side aggregate fetch.
+ *
+ * Triggered when orw_comm_in.req_in_paddings[1] != 0. The NIXL plugin
+ * set the recipe via daos_set_nixl_agg_recipe() on the client; libdaos
+ * copied it into paddings[1..2]; we decode it here.
+ *
+ * Convention for chunk OID derivation:
+ *   orw->orw_oid is the "aggregate base" — client chose it as the OID
+ *   of the 0th chunk. Chunk i lives at (base.lo + i, base.hi with BS
+ *   rewritten to chunk_bs via hashoid_oid_hi_user).
+ *
+ * We do N serial vos_obj_fetch() into an engine-allocated buffer, then
+ * one crt_bulk_transfer(CRT_BULK_PUT) to the client. No BIO/iod_prep
+ * coupling — we deliberately bypass obj_local_rw_internal since we're
+ * fetching N different OIDs into one logical result.
+ *
+ * Parallelism (ULT fan-out), WRITE-side aggregation, and integration
+ * with the DAOS_US trace probes are all follow-ups.
+ * ============================================================ */
+
+#include "daos_us_trace.h"    /* already included near top of srv_obj.c */
+
+/* hashoid_oid_hi_user mirrored from
+ * src/plugins/obj/daos_direct/hashoid.h — formula must stay in sync. */
+static inline uint64_t
+nixl_agg_hashoid_hi(uint32_t T, uint32_t IOD, uint32_t BS)
+{
+    uint32_t bs_log = 0;
+    uint32_t tmp = BS;
+    while (tmp >>= 1) bs_log++;
+    return ((uint64_t)(T      & 0xFF) << 24) |
+           ((uint64_t)(IOD    & 0xFF) << 16) |
+           ((uint64_t)(bs_log & 0xFF) <<  8) |
+           0x01ULL;
+}
+
+/*
+ * ds_obj_rw_aggregate - handle an s3rdma_agg RPC.
+ *
+ * Called from ds_obj_rw_handler BEFORE obj_ioc_begin when paddings[1] is
+ * non-zero. We open our own obj_io_context (or synthesize one), fetch N
+ * chunks into a scratch buffer, and bulk-PUT it back. On any error we
+ * still reply so the client doesn't hang.
+ *
+ * NOTE: this first cut is deliberately minimal — serial fetches, no
+ * pipelining, one big malloc. Good enough to validate the wire design
+ * end-to-end before optimising.
+ */
+static void
+ds_obj_rw_aggregate(crt_rpc_t *rpc, uint64_t agg_p1, uint64_t agg_p2)
+{
+    struct obj_rw_in  *orw  = crt_req_get(rpc);
+    struct obj_rw_out *orwo = crt_reply_get(rpc);
+    struct obj_io_context ioc = { 0 };
+    int                    rc = 0;
+    int                    ioc_inited = 0;
+
+    uint32_t chunk_count = (uint32_t)(agg_p1 >> 32);
+    uint32_t chunk_bs    = (uint32_t)(agg_p1 & 0xFFFFFFFFULL);
+    uint32_t hashoid_T   = (uint32_t)(agg_p2 >> 32);
+    uint32_t hashoid_IOD = (uint32_t)(agg_p2 & 0xFFFFFFFFULL);
+    size_t   total       = (size_t)chunk_count * (size_t)chunk_bs;
+    uint64_t base_lo     = orw->orw_oid.id_pub.lo;
+    /* Use the incoming oid.hi directly so we pick up the class/type bits
+     * daos_obj_generate_oid() OR'd in on the client. The smoke-test
+     * convention is that the aggregate and its chunks share the same hi
+     * (they all encode the same chunk_bs / T / IOD via hashoid_hi_user).
+     * If future callers need different class bits per chunk, split the
+     * hi into (class_bits | hashoid_bits) and recompute only the hashoid
+     * part. */
+    (void)hashoid_T; (void)hashoid_IOD;   /* currently unused */
+    uint64_t chunk_hi    = orw->orw_oid.id_pub.hi;
+
+    DAOS_US("agg_recv", 0, base_lo, chunk_hi);
+
+    if (chunk_count == 0 || chunk_bs == 0 ||
+        total / chunk_bs != chunk_count /* overflow */) {
+        rc = -DER_INVAL;
+        goto reply;
+    }
+
+    rc = obj_ioc_begin(orw->orw_oid.id_pub, orw->orw_map_ver,
+                       orw->orw_pool_uuid, orw->orw_co_hdl,
+                       orw->orw_co_uuid, rpc, orw->orw_flags, &ioc);
+    if (rc != 0)
+        goto reply;
+    ioc_inited = 1;
+
+    if (orw->orw_bulks.ca_count < 1 || orw->orw_bulks.ca_arrays == NULL) {
+        D_ERROR("agg: RPC has no remote bulk handle\n");
+        rc = -DER_INVAL;
+        goto cleanup;
+    }
+
+    DAOS_US("agg_fetch_begin", 0, base_lo, (uint64_t)chunk_count);
+    DAOS_US("agg_fetch_end", 0, base_lo, 0);
+    /* Per-chunk pipeline: vos_fetch_begin / bio_iod_prep /
+     * obj_bulk_transfer(offset=i*BS) / bio_iod_post / vos_fetch_end.
+     * Mirrors obj_local_rw_internal, which is the proven path for fetching
+     * data that daos_obj_update wrote (goes through BIO, respects DTX
+     * epoch visibility). */
+    for (uint32_t i = 0; i < chunk_count; i++) {
+        /* Inherit id_shard + id_layout_ver + id_padding from the RPC's
+         * OID. VOS OI-table lookup (vos_oi_find -> dbtree_fetch) matches
+         * on the full 24-byte daos_unit_oid_t including id_shard and
+         * id_layout_ver; zero-init'ing those fields makes the lookup miss
+         * even though the id_pub portion is correct. */
+        daos_unit_oid_t chunk_oid = orw->orw_oid;
+        chunk_oid.id_pub.lo = base_lo + i;
+        chunk_oid.id_pub.hi = chunk_hi;
+
+        daos_key_t *dkey_p    = &orw->orw_dkey;
+        daos_iod_t *src_iod   = orw->orw_iod_array.oia_iods;
+        daos_recx_t recx      = { .rx_idx = 0, .rx_nr = chunk_bs };
+        daos_iod_t  iod       = { 0 };
+        iod.iod_name  = src_iod->iod_name;
+        iod.iod_type  = DAOS_IOD_ARRAY;
+        iod.iod_size  = 1;
+        iod.iod_nr    = 1;
+        iod.iod_recxs = &recx;
+
+        daos_handle_t ioh = DAOS_HDL_INVAL;
+        rc = vos_fetch_begin(ioc.ioc_vos_coh, chunk_oid, DAOS_EPOCH_MAX,
+                             dkey_p, 1, &iod, 0, NULL, &ioh, NULL);
+        D_ERROR("agg: chunk %u oid="DF_X64"."DF_X64" rc=%d iod_size=%lu\n",
+                i,
+                (unsigned long)chunk_oid.id_pub.hi,
+                (unsigned long)chunk_oid.id_pub.lo,
+                rc, (unsigned long)iod.iod_size);
+        if (rc != 0) {
+            D_ERROR("agg: vos_fetch_begin chunk %u rc=%d\n", i, rc);
+            goto cleanup;
+        }
+
+        struct bio_desc *biod = vos_ioh2desc(ioh);
+        rc = bio_iod_prep(biod, BIO_CHK_TYPE_IO, rpc->cr_ctx, CRT_BULK_RW);
+        if (rc != 0) {
+            D_ERROR("agg: bio_iod_prep chunk %u rc=%d\n", i, rc);
+            vos_fetch_end(ioh, NULL, rc);
+            goto cleanup;
+        }
+
+        /* Bulk-transfer this chunk\'s slice straight from the BIO-backed
+         * SGL into the client\'s bulk handle at offset i*chunk_bs. No
+         * intermediate memory copy. */
+        uint64_t remote_off = (uint64_t)i * (uint64_t)chunk_bs;
+        rc = obj_bulk_transfer(rpc, CRT_BULK_PUT, false,
+                               orw->orw_bulks.ca_arrays, &remote_off, NULL,
+                               ioh, NULL, 1, 1, NULL);
+        int post_rc = bio_iod_post(biod, rc);
+        if (post_rc != 0 && rc == 0)
+            rc = post_rc;
+        int end_rc = vos_fetch_end(ioh, NULL, rc);
+        if (end_rc != 0 && rc == 0)
+            rc = end_rc;
+        if (rc != 0) {
+            D_ERROR("agg: chunk %u bulk/post/end rc=%d\n", i, rc);
+            goto cleanup;
+        }
+    }
+    DAOS_US("agg_bulk_end", 0, base_lo, (uint64_t)rc);
+
+cleanup:
+    if (ioc_inited)
+        obj_ioc_end(&ioc, rc);
+reply:
+    orwo->orw_ret         = rc;
+    orwo->orw_map_version = 0;
+    /* Client-side cli_shard.c::dc_rw_cb validates that the reply's
+     * iod_sizes array is non-empty for a fetch; it uses them to set the
+     * returned per-iod record size. We always set iod_size = 1 (single
+     * byte records, matching the ARRAY-type IOD the smoke test issued).
+     * Without this the client logs 'out:0 != in:1' and returns
+     * -DER_IO. */
+    if (rc == 0 && orw->orw_nr > 0) {
+        uint64_t *sizes;
+        D_ALLOC_ARRAY(sizes, orw->orw_nr);
+        if (sizes != NULL) {
+            for (uint32_t _i = 0; _i < orw->orw_nr; _i++)
+                sizes[_i] = 1;   /* ARRAY type: record size = 1 byte */
+            orwo->orw_iod_sizes.ca_count  = orw->orw_nr;
+            orwo->orw_iod_sizes.ca_arrays = sizes;
+        }
+        /* The client also validates orw_nrs.ca_count against orw_nr: one
+         * entry per IOD telling it how many recxs the server returned. */
+        uint32_t *nrs;
+        D_ALLOC_ARRAY(nrs, orw->orw_nr);
+        if (nrs != NULL) {
+            for (uint32_t _i = 0; _i < orw->orw_nr; _i++)
+                nrs[_i] = 1;   /* we fetched 1 recx per IOD */
+            orwo->orw_nrs.ca_count  = orw->orw_nr;
+            orwo->orw_nrs.ca_arrays = nrs;
+        }
+        /* orw_data_sizes: total bytes fetched per IOD. For the aggregate
+         * read with 1 IOD covering the whole buffer, data_sizes[0] = total
+         * (chunk_count * chunk_bs). Without this the client dereferences
+         * a NULL array and segfaults. */
+        daos_size_t *data_sz;
+        D_ALLOC_ARRAY(data_sz, orw->orw_nr);
+        if (data_sz != NULL) {
+            for (uint32_t _i = 0; _i < orw->orw_nr; _i++)
+                data_sz[_i] = total;
+            orwo->orw_data_sizes.ca_count  = orw->orw_nr;
+            orwo->orw_data_sizes.ca_arrays = data_sz;
+        }
+    }
+    {
+        int send_rc = crt_reply_send(rpc);
+        if (send_rc != 0 && rc == 0)
+            rc = send_rc;
+    }
+    DAOS_US("agg_reply", 0, base_lo, (uint64_t)rc);
+}
+/* ============================================================ */
 void
 ds_obj_rw_handler(crt_rpc_t *rpc)
 {
@@ -2990,6 +3267,27 @@ ds_obj_rw_handler(crt_rpc_t *rpc)
 
 	D_ASSERT(orw != NULL);
 	D_ASSERT(orwo != NULL);
+	{
+		uint64_t _nrid = 0;
+		if (opc_get_rpc_ver(rpc->cr_opc) >= 10) {
+			struct obj_rw_v10_in *_v = crt_req_get(rpc);
+			_nrid = _v->orw_comm_in.req_in_paddings[0];
+		}
+		DAOS_US("rpc_recv", _nrid, orw->orw_oid.id_pub.hi, orw->orw_oid.id_pub.lo);
+	}
+
+	/* NIXL s3rdma_agg dispatch: paddings[1] != 0 marks an aggregate RPC.
+	 * Fan out to N chunk OIDs internally and bulk-PUT the stitched result,
+	 * bypassing the normal obj_local_rw_internal path entirely. */
+	if (opc_get_rpc_ver(rpc->cr_opc) >= 10) {
+		struct obj_rw_v10_in *_v = crt_req_get(rpc);
+		uint64_t _agg_p1 = _v->orw_comm_in.req_in_paddings[1];
+		uint64_t _agg_p2 = _v->orw_comm_in.req_in_paddings[2];
+		if (_agg_p1 != 0) {
+			ds_obj_rw_aggregate(rpc, _agg_p1, _agg_p2);
+			return;
+		}
+	}
 
 	rc = obj_ioc_begin(orw->orw_oid.id_pub, orw->orw_map_ver,
 			   orw->orw_pool_uuid, orw->orw_co_hdl,

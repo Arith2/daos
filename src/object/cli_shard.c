@@ -21,6 +21,43 @@
 #include "cli_csum.h"
 #include "obj_rpc.h"
 #include "obj_internal.h"
+#include "daos/daos_nixl_req_id.h"
+
+/* NIXL request-ID + aggregate recipe plumbing. All via thread-local
+ * storage set by the NIXL plugin and consumed by obj_shard_rw_prep
+ * below. See include/daos/daos_nixl_req_id.h for the full design.
+ */
+static __thread uint64_t __daos_tls_nixl_req_id     = 0;
+static __thread uint64_t __daos_tls_nixl_agg_pack1  = 0;
+static __thread uint64_t __daos_tls_nixl_agg_pack2  = 0;
+void
+daos_set_nixl_req_id(uint64_t id)
+{
+	__daos_tls_nixl_req_id = id;
+}
+uint64_t
+daos_get_nixl_req_id(void)
+{
+	return __daos_tls_nixl_req_id;
+}
+void
+daos_set_nixl_agg_recipe(uint32_t chunk_count, uint32_t chunk_bs,
+			 uint32_t T, uint32_t IOD)
+{
+	__daos_tls_nixl_agg_pack1 =
+		((uint64_t)chunk_count << 32) | (uint64_t)chunk_bs;
+	__daos_tls_nixl_agg_pack2 =
+		((uint64_t)T << 32) | (uint64_t)IOD;
+}
+void
+daos_get_nixl_agg_recipe(uint64_t *p1, uint64_t *p2)
+{
+	if (p1 != NULL)
+		*p1 = __daos_tls_nixl_agg_pack1;
+	if (p2 != NULL)
+		*p2 = __daos_tls_nixl_agg_pack2;
+}
+
 
 static inline struct dc_obj_layout *
 obj_shard2layout(struct dc_obj_shard *shard)
@@ -1208,6 +1245,9 @@ dc_obj_shard_rw(struct dc_obj_shard *shard, enum obj_rpc_opc opc,
 	if (opc_get_rpc_ver(req->cr_opc) >= 10) {
 		orw_v10 = (struct obj_rw_v10_in *)orw;
 		orw_v10->orw_comm_in.req_in_enqueue_id = auxi->enqueue_id;
+		orw_v10->orw_comm_in.req_in_paddings[0] = __daos_tls_nixl_req_id;
+		orw_v10->orw_comm_in.req_in_paddings[1] = __daos_tls_nixl_agg_pack1;
+		orw_v10->orw_comm_in.req_in_paddings[2] = __daos_tls_nixl_agg_pack2;
 	}
 
 	D_DEBUG(DB_IO, "rpc %p opc %d "DF_UOID" "DF_KEY" rank %d tag %d eph "
