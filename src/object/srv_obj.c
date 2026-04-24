@@ -3124,66 +3124,116 @@ ds_obj_rw_aggregate(crt_rpc_t *rpc, uint64_t agg_p1, uint64_t agg_p2)
 
     DAOS_US("agg_fetch_begin", 0, base_lo, (uint64_t)chunk_count);
     DAOS_US("agg_fetch_end", 0, base_lo, 0);
-    /* Per-chunk pipeline: vos_fetch_begin / bio_iod_prep /
-     * obj_bulk_transfer(offset=i*BS) / bio_iod_post / vos_fetch_end.
-     * Mirrors obj_local_rw_internal, which is the proven path for fetching
-     * data that daos_obj_update wrote (goes through BIO, respects DTX
-     * epoch visibility). */
+    /* Three-phase pipeline to let the HCA work on multiple bulks in
+     * flight concurrently: (1) vos_fetch_begin + bio_iod_prep + ASYNC
+     * obj_bulk_transfer for every chunk, (2) wait once on a shared
+     * obj_bulk_args eventual, (3) bio_iod_post + vos_fetch_end per
+     * chunk. Mirrors the internal loop in obj_bulk_transfer itself,
+     * which passes the same eventual through bulk_cp back to the
+     * scheduler. */
+    daos_handle_t       *iohs  = NULL;
+    struct bio_desc    **biods = NULL;
+    uint64_t            *offs  = NULL;
+    struct obj_bulk_args bulk_arg = { 0 };
+
+    D_ALLOC_ARRAY(iohs,  chunk_count);
+    D_ALLOC_ARRAY(biods, chunk_count);
+    D_ALLOC_ARRAY(offs,  chunk_count);
+    if (iohs == NULL || biods == NULL || offs == NULL) {
+        rc = -DER_NOMEM;
+        goto agg_cleanup_arrays;
+    }
+    for (uint32_t i = 0; i < chunk_count; i++)
+        iohs[i] = DAOS_HDL_INVAL;
+
+    {
+        int abrc = ABT_eventual_create(sizeof(int), &bulk_arg.eventual);
+        if (abrc != 0) { rc = dss_abterr2der(abrc); goto agg_cleanup_arrays; }
+    }
+    bulk_arg.inited = true;
+    /* +1 so the last-in-flight decrement happens after we\'re done
+     * issuing all N bulks. Mirrors the hold-release pattern in
+     * obj_bulk_transfer itself. */
+    bulk_arg.bulks_inflight = 1;
+
     for (uint32_t i = 0; i < chunk_count; i++) {
-        /* Inherit id_shard + id_layout_ver + id_padding from the RPC's
-         * OID. VOS OI-table lookup (vos_oi_find -> dbtree_fetch) matches
-         * on the full 24-byte daos_unit_oid_t including id_shard and
-         * id_layout_ver; zero-init'ing those fields makes the lookup miss
-         * even though the id_pub portion is correct. */
+        /* Inherit id_shard + id_layout_ver + id_padding from the RPC\'s
+         * OID so vos_oi_find\'s 24-byte dbtree_fetch matches. */
         daos_unit_oid_t chunk_oid = orw->orw_oid;
         chunk_oid.id_pub.lo = base_lo + i;
         chunk_oid.id_pub.hi = chunk_hi;
 
-        daos_key_t *dkey_p    = &orw->orw_dkey;
-        daos_iod_t *src_iod   = orw->orw_iod_array.oia_iods;
-        daos_recx_t recx      = { .rx_idx = 0, .rx_nr = chunk_bs };
-        daos_iod_t  iod       = { 0 };
+        daos_key_t *dkey_p  = &orw->orw_dkey;
+        daos_iod_t *src_iod = orw->orw_iod_array.oia_iods;
+        daos_recx_t recx    = { .rx_idx = 0, .rx_nr = chunk_bs };
+        daos_iod_t  iod     = { 0 };
         iod.iod_name  = src_iod->iod_name;
         iod.iod_type  = DAOS_IOD_ARRAY;
         iod.iod_size  = 1;
         iod.iod_nr    = 1;
         iod.iod_recxs = &recx;
 
-        daos_handle_t ioh = DAOS_HDL_INVAL;
         rc = vos_fetch_begin(ioc.ioc_vos_coh, chunk_oid, DAOS_EPOCH_MAX,
-                             dkey_p, 1, &iod, 0, NULL, &ioh, NULL);
+                             dkey_p, 1, &iod, 0, NULL, &iohs[i], NULL);
         if (rc != 0) {
             D_ERROR("agg: vos_fetch_begin chunk %u rc=%d\n", i, rc);
-            goto cleanup;
+            goto agg_wait_and_cleanup;
         }
-
-        struct bio_desc *biod = vos_ioh2desc(ioh);
-        rc = bio_iod_prep(biod, BIO_CHK_TYPE_IO, rpc->cr_ctx, CRT_BULK_RW);
+        biods[i] = vos_ioh2desc(iohs[i]);
+        rc = bio_iod_prep(biods[i], BIO_CHK_TYPE_IO, rpc->cr_ctx, CRT_BULK_RW);
         if (rc != 0) {
             D_ERROR("agg: bio_iod_prep chunk %u rc=%d\n", i, rc);
-            vos_fetch_end(ioh, NULL, rc);
-            goto cleanup;
+            biods[i] = NULL;
+            goto agg_wait_and_cleanup;
         }
 
-        /* Bulk-transfer this chunk\'s slice straight from the BIO-backed
-         * SGL into the client\'s bulk handle at offset i*chunk_bs. No
-         * intermediate memory copy. */
-        uint64_t remote_off = (uint64_t)i * (uint64_t)chunk_bs;
+        offs[i] = (uint64_t)i * (uint64_t)chunk_bs;
+        /* ASYNC: obj_bulk_transfer returns after posting all per-iov
+         * crt_bulk_transfer() calls; completion is signaled on
+         * bulk_arg.eventual once bulks_inflight hits 0. */
         rc = obj_bulk_transfer(rpc, CRT_BULK_PUT, false,
-                               orw->orw_bulks.ca_arrays, &remote_off, NULL,
-                               ioh, NULL, 1, 1, NULL);
-        int post_rc = bio_iod_post(biod, rc);
-        if (post_rc != 0 && rc == 0)
-            rc = post_rc;
-        int end_rc = vos_fetch_end(ioh, NULL, rc);
-        if (end_rc != 0 && rc == 0)
-            rc = end_rc;
+                               orw->orw_bulks.ca_arrays, &offs[i], NULL,
+                               iohs[i], NULL, 1, 1, &bulk_arg);
         if (rc != 0) {
-            D_ERROR("agg: chunk %u bulk/post/end rc=%d\n", i, rc);
-            goto cleanup;
+            D_ERROR("agg: obj_bulk_transfer chunk %u rc=%d\n", i, rc);
+            goto agg_wait_and_cleanup;
+        }
+    }
+
+agg_wait_and_cleanup:
+    {
+        /* Release our +1 hold. If issuance failed partway through,
+         * inflight is already small; if full success, this is the last
+         * decrement. Either way, the eventual fires exactly once. */
+        int drop_rc = rc;
+        if (--bulk_arg.bulks_inflight == 0)
+            ABT_eventual_set(bulk_arg.eventual, &drop_rc, sizeof(drop_rc));
+        int *status = NULL;
+        ABT_eventual_wait(bulk_arg.eventual, (void **)&status);
+        if (rc == 0 && status != NULL)
+            rc = *status;
+    }
+    ABT_eventual_free(&bulk_arg.eventual);
+
+    /* Per-chunk teardown, now that all bulks have completed. */
+    for (uint32_t i = 0; i < chunk_count; i++) {
+        if (biods[i] != NULL) {
+            int prc = bio_iod_post(biods[i], rc);
+            if (prc != 0 && rc == 0)
+                rc = prc;
+        }
+        if (daos_handle_is_valid(iohs[i])) {
+            int erc = vos_fetch_end(iohs[i], NULL, rc);
+            if (erc != 0 && rc == 0)
+                rc = erc;
         }
     }
     DAOS_US("agg_bulk_end", 0, base_lo, (uint64_t)rc);
+
+agg_cleanup_arrays:
+    if (offs  != NULL) D_FREE(offs);
+    if (biods != NULL) D_FREE(biods);
+    if (iohs  != NULL) D_FREE(iohs);
 
 cleanup:
     if (ioc_inited)
