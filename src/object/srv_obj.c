@@ -3077,128 +3077,116 @@ nixl_agg_hashoid_hi(uint32_t T, uint32_t IOD, uint32_t BS)
  * end-to-end before optimising.
  */
 #include <abt.h>
+#include <daos/placement.h>
 
-#define AGG_WORKERS 32
+/* opt4: one ULT per target; each ULT runs on DSS_XS_VOS,tgt_id and does
+ * sgl-based vos_obj_fetch for its bucket of chunks into a shared
+ * agg_buf. Main xstream then issues one bulk_transfer PUT.
+ *
+ * Cross-target placement reconstruction matches the client's
+ * cli_obj.c:310 md setup (omd_ver/omd_pdom_lvl/omd_fdom_lvl/omd_pda)
+ * so pl_obj_place here returns the same layout the client used when
+ * daos_obj_update-ing each chunk. */
 
-struct agg_work_ctx {
-    crt_rpc_t              *rpc;
-    struct obj_io_context  *ioc;
-    daos_unit_oid_t         base_oid;  /* orw->orw_oid as a template */
-    uint64_t                chunk_hi;
-    uint64_t                base_lo;
-    uint32_t                chunk_count;
-    uint32_t                chunk_bs;
-    daos_key_t             *dkey_p;
-    daos_iod_t             *src_iod;
-    crt_bulk_t             *remote_bulks;
-    ABT_mutex               rc_mtx;
-    int                     agg_rc;   /* first non-zero rc across workers */
-    /* Lamport-style counter fetched-and-incremented per worker iteration.
-     * ABT is cooperative, so plain increment under ABT_mutex is fine and
-     * avoids a C11 atomic dependency we\'d have to add to the engine
-     * translation unit. */
-    ABT_mutex               next_mtx;
-    uint32_t                next_idx;
+#define AGG_MAX_TGTS             16
+#define AGG_MAX_CHUNKS_PER_TGT  256
+
+struct agg_tgt_bucket {
+    uint32_t chunk_idx[AGG_MAX_CHUNKS_PER_TGT];
+    uint32_t shard[AGG_MAX_CHUNKS_PER_TGT];
+    uint32_t n;
 };
 
-static uint32_t
-agg_next(struct agg_work_ctx *w)
-{
-    uint32_t i;
-    ABT_mutex_lock(w->next_mtx);
-    i = w->next_idx++;
-    ABT_mutex_unlock(w->next_mtx);
-    return i;
-}
+struct agg_tgt_worker_arg {
+    uuid_t                  pool_uuid;
+    uuid_t                  cont_uuid;
+    daos_unit_oid_t         base_oid;
+    uint64_t                base_lo;
+    uint64_t                chunk_hi;
+    uint32_t                chunk_bs;
+    uint32_t                layout_ver;
+    daos_key_t             *dkey_p;
+    daos_iod_t             *src_iod;
+    uint8_t                *agg_buf;
+    struct agg_tgt_bucket  *bucket;
+    int                     rc;
+};
 
 static void
-agg_worker_ult(void *arg)
+agg_tgt_worker_ult(void *arg)
 {
-    struct agg_work_ctx *w = (struct agg_work_ctx *)arg;
-    for (;;) {
-        uint32_t i = agg_next(w);
-        if (i >= w->chunk_count)
-            break;
+    struct agg_tgt_worker_arg *ta = (struct agg_tgt_worker_arg *)arg;
+    struct ds_cont_child      *cont = NULL;
+    int                        rc;
 
-        /* Per-chunk OID: inherit id_shard + id_layout_ver from base; only
-         * the 128-bit id_pub changes. */
-        daos_unit_oid_t chunk_oid = w->base_oid;
-        chunk_oid.id_pub.lo = w->base_lo + i;
-        chunk_oid.id_pub.hi = w->chunk_hi;
+    rc = ds_cont_child_lookup(ta->pool_uuid, ta->cont_uuid, &cont);
+    if (rc != 0 || cont == NULL) {
+        D_ERROR("agg: ds_cont_child_lookup rc=%d cont=%p\n", rc, cont);
+        ta->rc = rc ? rc : -DER_NONEXIST;
+        return;
+    }
 
-        daos_recx_t recx = { .rx_idx = 0, .rx_nr = w->chunk_bs };
+    for (uint32_t k = 0; k < ta->bucket->n; k++) {
+        uint32_t        i        = ta->bucket->chunk_idx[k];
+        daos_unit_oid_t chunk_oid = ta->base_oid;
+        chunk_oid.id_pub.lo      = ta->base_lo + i;
+        chunk_oid.id_pub.hi      = ta->chunk_hi;
+        chunk_oid.id_shard       = ta->bucket->shard[k];
+        chunk_oid.id_layout_ver  = ta->layout_ver;
+
+        daos_recx_t recx = { .rx_idx = 0, .rx_nr = ta->chunk_bs };
         daos_iod_t  iod  = { 0 };
-        iod.iod_name  = w->src_iod->iod_name;
+        iod.iod_name  = ta->src_iod->iod_name;
         iod.iod_type  = DAOS_IOD_ARRAY;
         iod.iod_size  = 1;
         iod.iod_nr    = 1;
         iod.iod_recxs = &recx;
 
-        daos_handle_t ioh = DAOS_HDL_INVAL;
-        int rc = vos_fetch_begin(w->ioc->ioc_vos_coh, chunk_oid,
-                                 DAOS_EPOCH_MAX, w->dkey_p, 1, &iod,
-                                 0, NULL, &ioh, NULL);
-        if (rc != 0)
-            goto record;
+        d_iov_t     iov;
+        d_iov_set(&iov, ta->agg_buf + (size_t)i * ta->chunk_bs, ta->chunk_bs);
+        d_sg_list_t sgl = { .sg_nr = 1, .sg_iovs = &iov };
 
-        struct bio_desc *biod = vos_ioh2desc(ioh);
-        rc = bio_iod_prep(biod, BIO_CHK_TYPE_IO, w->rpc->cr_ctx,
-                          CRT_BULK_RW);
+        rc = vos_obj_fetch(cont->sc_hdl, chunk_oid, DAOS_EPOCH_MAX, 0,
+                           ta->dkey_p, 1, &iod, &sgl);
         if (rc != 0) {
-            vos_fetch_end(ioh, NULL, rc);
-            goto record;
-        }
-
-        uint64_t remote_off = (uint64_t)i * (uint64_t)w->chunk_bs;
-        /* SYNC bulk transfer: yields this ULT on the internal eventual;
-         * sibling ULTs run meanwhile, so K chunks are in flight at once. */
-        rc = obj_bulk_transfer(w->rpc, CRT_BULK_PUT, false,
-                               w->remote_bulks, &remote_off, NULL,
-                               ioh, NULL, 1, 1, NULL);
-        int prc = bio_iod_post(biod, rc);
-        int erc = vos_fetch_end(ioh, NULL, rc);
-        if (rc == 0) rc = prc;
-        if (rc == 0) rc = erc;
-
-record:
-        if (rc != 0) {
-            ABT_mutex_lock(w->rc_mtx);
-            if (w->agg_rc == 0)
-                w->agg_rc = rc;
-            ABT_mutex_unlock(w->rc_mtx);
+            D_ERROR("agg: vos_obj_fetch chunk[%u] oid=%016lx.%016lx "
+                    "shard=%u rc=%d\n", i, chunk_oid.id_pub.hi,
+                    chunk_oid.id_pub.lo, chunk_oid.id_shard, rc);
+            ta->rc = rc;
+            goto out;
         }
     }
+
+out:
+    ds_cont_child_put(cont);
 }
 
 static void
 ds_obj_rw_aggregate(crt_rpc_t *rpc, uint64_t agg_p1, uint64_t agg_p2)
 {
-    struct obj_rw_in  *orw  = crt_req_get(rpc);
-    struct obj_rw_out *orwo = crt_reply_get(rpc);
-    struct obj_io_context ioc = { 0 };
-    int                    rc = 0;
-    int                    ioc_inited = 0;
+    struct obj_rw_in          *orw  = crt_req_get(rpc);
+    struct obj_rw_out         *orwo = crt_reply_get(rpc);
+    struct obj_io_context      ioc  = { 0 };
+    int                        rc = 0;
+    int                        ioc_inited = 0;
+    uint8_t                   *agg_buf = NULL;
+    struct agg_tgt_bucket     *buckets = NULL;
+    struct agg_tgt_worker_arg *wargs   = NULL;
+    ABT_thread                *ults    = NULL;
+    struct pl_map             *pl_map  = NULL;
 
     uint32_t chunk_count = (uint32_t)(agg_p1 >> 32);
     uint32_t chunk_bs    = (uint32_t)(agg_p1 & 0xFFFFFFFFULL);
-    uint32_t hashoid_T   = (uint32_t)(agg_p2 >> 32);
-    uint32_t hashoid_IOD = (uint32_t)(agg_p2 & 0xFFFFFFFFULL);
+    (void)agg_p2;
     size_t   total       = (size_t)chunk_count * (size_t)chunk_bs;
     uint64_t base_lo     = orw->orw_oid.id_pub.lo;
-    /* Use the incoming oid.hi directly so we pick up the class/type bits
-     * daos_obj_generate_oid() OR'd in on the client. The smoke-test
-     * convention is that the aggregate and its chunks share the same hi
-     * (they all encode the same chunk_bs / T / IOD via hashoid_hi_user).
-     * If future callers need different class bits per chunk, split the
-     * hi into (class_bits | hashoid_bits) and recompute only the hashoid
-     * part. */
-    (void)hashoid_T; (void)hashoid_IOD;   /* currently unused */
     uint64_t chunk_hi    = orw->orw_oid.id_pub.hi;
 
     DAOS_US("agg_recv", 0, base_lo, chunk_hi);
 
     if (chunk_count == 0 || chunk_bs == 0 ||
-        total / chunk_bs != chunk_count /* overflow */) {
+        total / chunk_bs != chunk_count ||
+        chunk_count > (uint32_t)AGG_MAX_TGTS * AGG_MAX_CHUNKS_PER_TGT) {
         rc = -DER_INVAL;
         goto reply;
     }
@@ -3216,65 +3204,137 @@ ds_obj_rw_aggregate(crt_rpc_t *rpc, uint64_t agg_p1, uint64_t agg_p2)
         goto cleanup;
     }
 
+    D_ALLOC(agg_buf, total);
+    if (!agg_buf) { rc = -DER_NOMEM; goto cleanup; }
+    D_ALLOC_ARRAY(buckets, AGG_MAX_TGTS);
+    if (!buckets) { rc = -DER_NOMEM; goto cleanup; }
+    D_ALLOC_ARRAY(wargs, AGG_MAX_TGTS);
+    if (!wargs)   { rc = -DER_NOMEM; goto cleanup; }
+    D_ALLOC_ARRAY(ults, AGG_MAX_TGTS);
+    if (!ults)    { rc = -DER_NOMEM; goto cleanup; }
+
+    pl_map = pl_map_find(orw->orw_pool_uuid, orw->orw_oid.id_pub);
+    if (pl_map == NULL) {
+        D_ERROR("agg: pl_map_find failed\n");
+        rc = -DER_NONEXIST;
+        goto cleanup;
+    }
+    uint32_t map_ver   = pool_map_get_version(pl_map->pl_poolmap);
+    uint32_t pdom_lvl  = ioc.ioc_coc ? ioc.ioc_coc->sc_props.dcp_perf_domain : 0;
+    uint32_t fdom_lvl  = ioc.ioc_coc ? ioc.ioc_coc->sc_props.dcp_redun_lvl  : 0;
+    uint32_t pda       = ioc.ioc_coc ? daos_cont_props2pda(&ioc.ioc_coc->sc_props, false) : 0;
+    uint32_t layout_v  = ioc.ioc_layout_ver ? ioc.ioc_layout_ver : 2;
+
     DAOS_US("agg_fetch_begin", 0, base_lo, (uint64_t)chunk_count);
-    DAOS_US("agg_fetch_end", 0, base_lo, 0);
-    /* Opt3: spawn K ULT workers; each pulls chunks from a shared
-     * counter and runs the full vos_fetch_begin + bio_iod_prep +
-     * SYNC obj_bulk_transfer + bio_iod_post + vos_fetch_end chain.
-     * ULT yields on the internal bulk eventual, letting siblings
-     * run → K chunks in flight at the HCA / VOS at any moment. */
-    {
-        struct agg_work_ctx w = { 0 };
-        ABT_thread          workers[AGG_WORKERS];
-        int                 nspawned = 0;
 
-        w.rpc          = rpc;
-        w.ioc          = &ioc;
-        w.base_oid     = orw->orw_oid;
-        w.chunk_hi     = chunk_hi;
-        w.base_lo      = base_lo;
-        w.chunk_count  = chunk_count;
-        w.chunk_bs     = chunk_bs;
-        w.dkey_p       = &orw->orw_dkey;
-        w.src_iod      = orw->orw_iod_array.oia_iods;
-        w.remote_bulks = orw->orw_bulks.ca_arrays;
-        w.agg_rc       = 0;
-        w.next_idx     = 0;
-        ABT_mutex_create(&w.rc_mtx);
-        ABT_mutex_create(&w.next_mtx);
+    /* dkey hash is the same for every chunk (same dkey on all per-chunk
+     * writes), so compute once and reuse. Note: the hash depends on the
+     * oid only when daos_is_dkey_uint64(oid) — which is determined by
+     * otype bits in oid.hi. All chunks share the same otype (client uses
+     * one oid template), so using any chunk's oid is equivalent. */
+    uint64_t dkey_hash = obj_dkey2hash(orw->orw_oid.id_pub, &orw->orw_dkey);
 
-        DAOS_US("agg_fetch_end", 0, base_lo, 0);
-
-        /* Clamp worker count to chunk count — no benefit spawning more
-         * ULTs than chunks, and spawning/joining N empty ULTs is pure
-         * overhead at small aggregate sizes. */
-        int nworkers = AGG_WORKERS;
-        if ((uint32_t)nworkers > chunk_count)
-            nworkers = (int)chunk_count;
-
-        for (int k = 0; k < nworkers; k++) {
-            rc = dss_ult_create(agg_worker_ult, &w, DSS_XS_SELF, 0, 0,
-                                &workers[k]);
-            if (rc != 0) {
-                D_ERROR("agg: dss_ult_create worker %d rc=%d\n", k, rc);
-                break;
-            }
-            nspawned++;
+    for (uint32_t i = 0; i < chunk_count; i++) {
+        daos_obj_id_t       cid = { .lo = base_lo + i, .hi = chunk_hi };
+        struct daos_obj_md  md  = { 0 };
+        md.omd_id       = cid;
+        md.omd_ver      = map_ver;
+        md.omd_pdom_lvl = pdom_lvl;
+        md.omd_fdom_lvl = fdom_lvl;
+        md.omd_pda      = pda;
+        struct pl_obj_layout *layout = NULL;
+        rc = pl_obj_place(pl_map, layout_v, &md, 0, NULL, &layout);
+        if (rc != 0 || layout == NULL) {
+            D_ERROR("agg: pl_obj_place chunk[%u] rc=%d\n", i, rc);
+            goto cleanup;
         }
-        for (int k = 0; k < nspawned; k++)
-            ABT_thread_join(workers[k]);
+        /* Pick the right shard: dkey_hash -> grp_idx, then
+         * layout->ol_shards[grp_idx * grp_size]. For OR_RP_1 (OC_SX)
+         * grp_size = 1, so shard_idx = grp_idx. */
+        uint32_t grp_nr   = layout->ol_grp_nr;
+        uint32_t grp_size = layout->ol_grp_size;
+        int      grp_idx  = obj_pl_grp_idx(layout_v, dkey_hash, grp_nr);
+        if (grp_idx < 0) {
+            D_ERROR("agg: obj_pl_grp_idx chunk[%u] rc=%d\n", i, grp_idx);
+            pl_obj_layout_free(layout);
+            rc = grp_idx;
+            goto cleanup;
+        }
+        uint32_t sh_idx = (uint32_t)grp_idx * grp_size;
+        uint32_t tgt    = layout->ol_shards[sh_idx].po_index;
+        uint32_t shard  = layout->ol_shards[sh_idx].po_shard;
+        pl_obj_layout_free(layout);
 
-        if (rc == 0 || rc == -DER_SUCCESS)
-            rc = w.agg_rc;
-        ABT_mutex_free(&w.rc_mtx);
-        ABT_mutex_free(&w.next_mtx);
-        DAOS_US("agg_bulk_end", 0, base_lo, (uint64_t)rc);
+        if (tgt >= AGG_MAX_TGTS || buckets[tgt].n >= AGG_MAX_CHUNKS_PER_TGT) {
+            D_ERROR("agg: bucket overflow chunk[%u] tgt=%u n=%u\n",
+                    i, tgt, tgt < AGG_MAX_TGTS ? buckets[tgt].n : 0);
+            rc = -DER_INVAL;
+            goto cleanup;
+        }
+        buckets[tgt].chunk_idx[buckets[tgt].n] = i;
+        buckets[tgt].shard[buckets[tgt].n]     = shard;
+        buckets[tgt].n++;
     }
 
-/* agg_cleanup_arrays removed: opt3 has no heap arrays to free */
+    /* Dispatch one ULT per non-empty target on DSS_XS_VOS,tgt_id. */
+    for (uint32_t t = 0; t < AGG_MAX_TGTS; t++) {
+        if (buckets[t].n == 0)
+            continue;
+        uuid_copy(wargs[t].pool_uuid, orw->orw_pool_uuid);
+        uuid_copy(wargs[t].cont_uuid, orw->orw_co_uuid);
+        wargs[t].base_oid   = orw->orw_oid;
+        wargs[t].base_lo    = base_lo;
+        wargs[t].chunk_hi   = chunk_hi;
+        wargs[t].chunk_bs   = chunk_bs;
+        wargs[t].layout_ver = layout_v;
+        wargs[t].dkey_p     = &orw->orw_dkey;
+        wargs[t].src_iod    = orw->orw_iod_array.oia_iods;
+        wargs[t].agg_buf    = agg_buf;
+        wargs[t].bucket     = &buckets[t];
+        wargs[t].rc         = 0;
+        int drc = dss_ult_create(agg_tgt_worker_ult, &wargs[t],
+                                 DSS_XS_VOS, (int)t, 0, &ults[t]);
+        if (drc != 0) {
+            D_ERROR("agg: dss_ult_create tgt=%u rc=%d\n", t, drc);
+            ults[t] = ABT_THREAD_NULL;
+            if (rc == 0) rc = drc;
+        }
+    }
 
+    for (uint32_t t = 0; t < AGG_MAX_TGTS; t++) {
+        if (ults[t] == ABT_THREAD_NULL) continue;
+        ABT_thread_join(ults[t]);
+        ABT_thread_free(&ults[t]);
+        if (rc == 0 && wargs[t].rc != 0)
+            rc = wargs[t].rc;
+    }
+
+    DAOS_US("agg_fetch_end", 0, base_lo, (uint64_t)rc);
+
+    if (rc != 0)
+        goto cleanup;
+
+    /* One bulk_transfer PUT over the stitched buffer. */
+    {
+        d_iov_t     iov;
+        d_sg_list_t sgl;
+        d_sg_list_t *sgl_ptr = &sgl;
+        d_iov_set(&iov, agg_buf, total);
+        sgl.sg_nr      = 1;
+        sgl.sg_nr_out  = 1;
+        sgl.sg_iovs    = &iov;
+        rc = obj_bulk_transfer(rpc, CRT_BULK_PUT, false,
+                               orw->orw_bulks.ca_arrays, NULL, NULL,
+                               DAOS_HDL_INVAL, &sgl_ptr, 1, 1, NULL);
+    }
+    DAOS_US("agg_bulk_end", 0, base_lo, (uint64_t)rc);
 
 cleanup:
+    if (pl_map)  pl_map_decref(pl_map);
+    if (agg_buf) D_FREE(agg_buf);
+    if (buckets) D_FREE(buckets);
+    if (wargs)   D_FREE(wargs);
+    if (ults)    D_FREE(ults);
     if (ioc_inited)
         obj_ioc_end(&ioc, rc);
 reply:
