@@ -3152,11 +3152,6 @@ ds_obj_rw_aggregate(crt_rpc_t *rpc, uint64_t agg_p1, uint64_t agg_p2)
         daos_handle_t ioh = DAOS_HDL_INVAL;
         rc = vos_fetch_begin(ioc.ioc_vos_coh, chunk_oid, DAOS_EPOCH_MAX,
                              dkey_p, 1, &iod, 0, NULL, &ioh, NULL);
-        D_ERROR("agg: chunk %u oid="DF_X64"."DF_X64" rc=%d iod_size=%lu\n",
-                i,
-                (unsigned long)chunk_oid.id_pub.hi,
-                (unsigned long)chunk_oid.id_pub.lo,
-                rc, (unsigned long)iod.iod_size);
         if (rc != 0) {
             D_ERROR("agg: vos_fetch_begin chunk %u rc=%d\n", i, rc);
             goto cleanup;
