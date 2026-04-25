@@ -3244,7 +3244,8 @@ agg_tgt_worker_ult(void *arg)
 }
 
 static void
-ds_obj_rw_aggregate(crt_rpc_t *rpc, uint64_t agg_p1, uint64_t agg_p2)
+ds_obj_rw_aggregate(crt_rpc_t *rpc, uint64_t agg_p1, uint64_t agg_p2,
+                    uint64_t agg_p3)
 {
     struct obj_rw_in          *orw  = crt_req_get(rpc);
     struct obj_rw_out         *orwo = crt_reply_get(rpc);
@@ -3261,6 +3262,21 @@ ds_obj_rw_aggregate(crt_rpc_t *rpc, uint64_t agg_p1, uint64_t agg_p2)
     uint32_t chunk_count = (uint32_t)(agg_p1 >> 32);
     uint32_t chunk_bs    = (uint32_t)(agg_p1 & 0xFFFFFFFFULL);
     (void)agg_p2;
+
+    /* paddings[3] packs the container-level scalars the client knows
+     * (so the server doesn't need obj_ioc_begin -> ds_cont_child_lookup,
+     * which is per-target-xstream TLS and would fail on a helper).
+     * Layout:
+     *   bits  0-7  : pdom_lvl   (perf_domain enum, small)
+     *   bits  8-15 : fdom_lvl   (redun_lvl enum, small)
+     *   bits 16-31 : layout_v   (dcp_obj_version, ≤65535)
+     *   bits 32-63 : pda        (full uint32, daos_cont_props2pda result)
+     * agg_p3 == 0 means client didn't pack — fall back to obj_ioc_begin. */
+    uint32_t client_pdom  = (uint32_t)( agg_p3        & 0xFF);
+    uint32_t client_fdom  = (uint32_t)((agg_p3 >>  8) & 0xFF);
+    uint32_t client_lver  = (uint32_t)((agg_p3 >> 16) & 0xFFFF);
+    uint32_t client_pda   = (uint32_t)( agg_p3 >> 32);
+    bool     have_client_props = (agg_p3 != 0);
     size_t   total       = (size_t)chunk_count * (size_t)chunk_bs;
     uint64_t base_lo     = orw->orw_oid.id_pub.lo;
     uint64_t chunk_hi    = orw->orw_oid.id_pub.hi;
@@ -3274,12 +3290,19 @@ ds_obj_rw_aggregate(crt_rpc_t *rpc, uint64_t agg_p1, uint64_t agg_p2)
         goto reply;
     }
 
-    rc = obj_ioc_begin(orw->orw_oid.id_pub, orw->orw_map_ver,
-                       orw->orw_pool_uuid, orw->orw_co_hdl,
-                       orw->orw_co_uuid, rpc, orw->orw_flags, &ioc);
-    if (rc != 0)
-        goto reply;
-    ioc_inited = 1;
+    /* Skip obj_ioc_begin entirely when the client has packed the four
+     * container-level scalars in paddings[3]. obj_ioc_begin requires
+     * per-xstream cont_child cache (only populated on target xstreams),
+     * so it would fail on helper xstreams. With client-provided props we
+     * can run the whole aggregate handler on a helper. */
+    if (!have_client_props) {
+        rc = obj_ioc_begin(orw->orw_oid.id_pub, orw->orw_map_ver,
+                           orw->orw_pool_uuid, orw->orw_co_hdl,
+                           orw->orw_co_uuid, rpc, orw->orw_flags, &ioc);
+        if (rc != 0)
+            goto reply;
+        ioc_inited = 1;
+    }
 
     if (orw->orw_bulks.ca_count < 1 || orw->orw_bulks.ca_arrays == NULL) {
         D_ERROR("agg: RPC has no remote bulk handle\n");
@@ -3311,11 +3334,19 @@ ds_obj_rw_aggregate(crt_rpc_t *rpc, uint64_t agg_p1, uint64_t agg_p2)
         rc = -DER_NONEXIST;
         goto cleanup;
     }
-    uint32_t map_ver   = pool_map_get_version(pl_map->pl_poolmap);
-    uint32_t pdom_lvl  = ioc.ioc_coc ? ioc.ioc_coc->sc_props.dcp_perf_domain : 0;
-    uint32_t fdom_lvl  = ioc.ioc_coc ? ioc.ioc_coc->sc_props.dcp_redun_lvl  : 0;
-    uint32_t pda       = ioc.ioc_coc ? daos_cont_props2pda(&ioc.ioc_coc->sc_props, false) : 0;
-    uint32_t layout_v  = ioc.ioc_layout_ver ? ioc.ioc_layout_ver : 2;
+    uint32_t map_ver = pool_map_get_version(pl_map->pl_poolmap);
+    uint32_t pdom_lvl, fdom_lvl, pda, layout_v;
+    if (have_client_props) {
+        pdom_lvl = client_pdom;
+        fdom_lvl = client_fdom;
+        pda      = client_pda;
+        layout_v = client_lver ? client_lver : 2;
+    } else {
+        pdom_lvl = ioc.ioc_coc ? ioc.ioc_coc->sc_props.dcp_perf_domain : 0;
+        fdom_lvl = ioc.ioc_coc ? ioc.ioc_coc->sc_props.dcp_redun_lvl  : 0;
+        pda      = ioc.ioc_coc ? daos_cont_props2pda(&ioc.ioc_coc->sc_props, false) : 0;
+        layout_v = ioc.ioc_layout_ver ? ioc.ioc_layout_ver : 2;
+    }
 
     DAOS_US("agg_fetch_begin", 0, base_lo, (uint64_t)chunk_count);
 
@@ -3551,8 +3582,9 @@ ds_obj_rw_handler(crt_rpc_t *rpc)
 		struct obj_rw_v10_in *_v = crt_req_get(rpc);
 		uint64_t _agg_p1 = _v->orw_comm_in.req_in_paddings[1];
 		uint64_t _agg_p2 = _v->orw_comm_in.req_in_paddings[2];
+		uint64_t _agg_p3 = _v->orw_comm_in.req_in_paddings[3];
 		if (_agg_p1 != 0) {
-			ds_obj_rw_aggregate(rpc, _agg_p1, _agg_p2);
+			ds_obj_rw_aggregate(rpc, _agg_p1, _agg_p2, _agg_p3);
 			return;
 		}
 	}

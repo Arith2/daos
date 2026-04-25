@@ -1158,6 +1158,45 @@ dc_obj_shard_rw(struct dc_obj_shard *shard, enum obj_rpc_opc opc,
 	tgt_ep.ep_grp = pool->dp_sys->sy_group;
 	tgt_ep.ep_tag = shard->do_target_idx;
 	tgt_ep.ep_rank = shard->do_target_rank;
+	/* When an aggregation recipe is set in TLS, route the RPC to a
+	 * helper xstream instead of a target xstream. Helper xstreams
+	 * have their own crt context (and HG class), are dedicated for
+	 * non-VOS work, and won't host stage B sub-ULTs — so target
+	 * xstreams keep 100%% of their CPU for VOS reads.
+	 *
+	 * Helper ep_tag layout (engine internal, derived from
+	 * srv_internal.h:DSS_MAIN_XS_ID logic):
+	 *   target ctx_id = DAOS_TGT0_OFFSET + tgt_idx        (0..ntgt-1 → 2..2+ntgt-1)
+	 *   helper ctx_id = DAOS_TGT0_OFFSET + ntgt + helper_idx
+	 * For our config (sys_xs=2, targets=8, helpers=4):
+	 *   target ep_tag: 2..9
+	 *   helper ep_tag: 10..13
+	 *
+	 * We round-robin over helpers via agg_pack1 (chunk_count<<32|bs)
+	 * — different layers have different OIDs and pack1 values, so the
+	 * hash distributes them. */
+	if (__daos_tls_nixl_agg_pack1 != 0) {
+		/* Helper-routing for aggregate RPCs.
+		 *
+		 * NOTE: dc_obj_req_create adds DAOS_TGT0_OFFSET=2 via
+		 * daos_rpc_tag() AFTER we set ep_tag here. So the value
+		 * stored here is a raw "target-or-helper index" that gets
+		 * shifted by +2 to become the actual cart ctx_id.
+		 *
+		 * For sys_xs=3 (sys+swim+drpc), targets=8, helpers=4:
+		 *   target raw idx 0..7 → ctx_id 2..9   (after +2 shift)
+		 *   helper raw idx 8..11 → ctx_id 10..13 (after +2 shift)
+		 *
+		 * If you change targets or nr_xs_helpers in the server
+		 * config (daos_server_*.yml), update these constants. */
+		const uint32_t NIXL_AGG_NTGT     = 8;
+		const uint32_t NIXL_AGG_NHELPERS = 4;
+		uint64_t       mix               = shard->do_id.id_pub.lo
+		                                 ^ shard->do_id.id_pub.hi
+		                                 ^ __daos_tls_nixl_agg_pack1;
+		uint32_t       hidx = (uint32_t)(mix % NIXL_AGG_NHELPERS);
+		tgt_ep.ep_tag = NIXL_AGG_NTGT + hidx;   /* +2 added by daos_rpc_tag */
+	}
 	rw_args.tgt_ep = tgt_ep;
 	if ((int)tgt_ep.ep_rank < 0)
 		D_GOTO(out, rc = (int)tgt_ep.ep_rank);
@@ -1248,6 +1287,25 @@ dc_obj_shard_rw(struct dc_obj_shard *shard, enum obj_rpc_opc opc,
 		orw_v10->orw_comm_in.req_in_paddings[0] = __daos_tls_nixl_req_id;
 		orw_v10->orw_comm_in.req_in_paddings[1] = __daos_tls_nixl_agg_pack1;
 		orw_v10->orw_comm_in.req_in_paddings[2] = __daos_tls_nixl_agg_pack2;
+		/* Pack container-level scalars into paddings[3] when an
+		 * aggregation recipe is set so the server-side aggregate
+		 * handler can run without obj_ioc_begin / ds_cont_child_lookup
+		 * (which require per-target-xstream TLS state and would fail
+		 * if the handler runs on a helper xstream). Layout:
+		 *   bits  0-7 : pdom_lvl
+		 *   bits  8-15: fdom_lvl
+		 *   bits 16-31: layout_version
+		 *   bits 32-63: pda
+		 */
+		if (__daos_tls_nixl_agg_pack1 != 0 && shard->do_obj != NULL) {
+			struct dc_object *obj = shard->do_obj;
+			uint64_t          props;
+			props =  ((uint64_t)(obj->cob_md.omd_pdom_lvl & 0xFFu))
+			      | ((uint64_t)(obj->cob_md.omd_fdom_lvl & 0xFFu)  <<  8)
+			      | ((uint64_t)(obj->cob_layout_version  & 0xFFFFu) << 16)
+			      | ((uint64_t)(obj->cob_md.omd_pda)               << 32);
+			orw_v10->orw_comm_in.req_in_paddings[3] = props;
+		}
 	}
 
 	D_DEBUG(DB_IO, "rpc %p opc %d "DF_UOID" "DF_KEY" rank %d tag %d eph "
