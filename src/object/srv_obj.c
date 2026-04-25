@@ -3090,7 +3090,26 @@ nixl_agg_hashoid_hi(uint32_t T, uint32_t IOD, uint32_t BS)
 
 #define AGG_MAX_TGTS             16
 #define AGG_MAX_CHUNKS_PER_TGT  256
-#define AGG_TGT_IODEPTH           8   /* in-flight fetches per target */
+#define AGG_TGT_IODEPTH           4   /* in-flight fetches per target — matches fig 9 4x8 VOS sweet spot */
+
+/* Global fetch-slot mutex: serializes the placement+fan-out+VOS phase of
+ * ds_obj_rw_aggregate() so that at any instant only ONE aggregate
+ * consumes the 8×4=32 VOS sub-ULT concurrency budget. Extra aggregate
+ * RPCs queue here. The following bulk_transfer + reply phases run
+ * UNLOCKED, so aggregate N's bulk overlaps with aggregate N+1's fetch. */
+static ABT_mutex       g_agg_fetch_mtx = ABT_MUTEX_NULL;
+static pthread_mutex_t g_agg_init_mtx  = PTHREAD_MUTEX_INITIALIZER;
+
+static inline void
+agg_fetch_mtx_ensure(void)
+{
+    if (g_agg_fetch_mtx != ABT_MUTEX_NULL)
+        return;
+    pthread_mutex_lock(&g_agg_init_mtx);
+    if (g_agg_fetch_mtx == ABT_MUTEX_NULL)
+        ABT_mutex_create(&g_agg_fetch_mtx);
+    pthread_mutex_unlock(&g_agg_init_mtx);
+}
 
 struct agg_tgt_bucket {
     uint32_t chunk_idx[AGG_MAX_CHUNKS_PER_TGT];
@@ -3111,6 +3130,13 @@ struct agg_tgt_worker_arg {
     uint8_t                *agg_buf;
     struct agg_tgt_bucket  *bucket;
     int                     rc;
+    /* Level-1 per-chunk interleaved bulk fields. Sub-ULTs issue
+     * crt_bulk_transfer for each chunk as soon as its vos_obj_fetch
+     * returns, so bulk transfer overlaps with ongoing fetches on other
+     * chunks / targets, instead of being a serial phase at the end. */
+    crt_rpc_t              *rpc;
+    crt_bulk_t              local_bulk;   /* wraps agg_buf over whole 16 MiB */
+    crt_bulk_t              remote_bulk;  /* client's receive buffer handle */
 };
 
 /* Per-xstream sub-worker state: shares container handle + pulls chunks
@@ -3230,6 +3256,7 @@ ds_obj_rw_aggregate(crt_rpc_t *rpc, uint64_t agg_p1, uint64_t agg_p2)
     struct agg_tgt_worker_arg *wargs   = NULL;
     ABT_thread                *ults    = NULL;
     struct pl_map             *pl_map  = NULL;
+    bool                       fetch_locked = false;
 
     uint32_t chunk_count = (uint32_t)(agg_p1 >> 32);
     uint32_t chunk_bs    = (uint32_t)(agg_p1 & 0xFFFFFFFFULL);
@@ -3269,6 +3296,15 @@ ds_obj_rw_aggregate(crt_rpc_t *rpc, uint64_t agg_p1, uint64_t agg_p2)
     D_ALLOC_ARRAY(ults, AGG_MAX_TGTS);
     if (!ults)    { rc = -DER_NOMEM; goto cleanup; }
 
+    /* Note: local_bulk is NOT created here anymore. Each target worker
+     * creates its OWN local bulk with its own xstream's dmi_ctx so that
+     * Mercury progress driving the per-chunk bulk_transfers runs on the
+     * same xstream that issued them (avoids cross-xstream progress
+     * starvation → DER_CANCELED). */
+
+    /* Placement setup (pl_obj_place × chunk_count) is pure computation
+     * and runs OUTSIDE the fetch mutex so PIPE>1 aggregates can bucket
+     * in parallel. The mutex only guards the actual VOS sub-ULT window. */
     pl_map = pl_map_find(orw->orw_pool_uuid, orw->orw_oid.id_pub);
     if (pl_map == NULL) {
         D_ERROR("agg: pl_map_find failed\n");
@@ -3332,6 +3368,16 @@ ds_obj_rw_aggregate(crt_rpc_t *rpc, uint64_t agg_p1, uint64_t agg_p2)
         buckets[tgt].n++;
     }
 
+    /* Acquire the global fetch-slot NOW — placement + bucketing above
+     * is already done. Only the actual VOS sub-ULT window (dispatch +
+     * join) is serialized, so at most one aggregate is consuming the
+     * 8×4 = 32 VOS concurrency budget at a time. The bulk_transfer
+     * afterwards runs UNLOCKED so aggregate N's bulk overlaps with
+     * aggregate N+1's VOS fetch. */
+    agg_fetch_mtx_ensure();
+    ABT_mutex_lock(g_agg_fetch_mtx);
+    fetch_locked = true;
+
     /* Dispatch one ULT per non-empty target on DSS_XS_VOS,tgt_id. */
     for (uint32_t t = 0; t < AGG_MAX_TGTS; t++) {
         if (buckets[t].n == 0)
@@ -3348,6 +3394,11 @@ ds_obj_rw_aggregate(crt_rpc_t *rpc, uint64_t agg_p1, uint64_t agg_p2)
         wargs[t].agg_buf    = agg_buf;
         wargs[t].bucket     = &buckets[t];
         wargs[t].rc         = 0;
+        /* Level-1 per-chunk bulk fields; local_bulk is created inside
+         * the target worker using its own xstream's dmi_ctx. */
+        wargs[t].rpc         = rpc;
+        wargs[t].local_bulk  = CRT_BULK_NULL;
+        wargs[t].remote_bulk = orw->orw_bulks.ca_arrays[0];
         int drc = dss_ult_create(agg_tgt_worker_ult, &wargs[t],
                                  DSS_XS_VOS, (int)t, 0, &ults[t]);
         if (drc != 0) {
@@ -3365,12 +3416,21 @@ ds_obj_rw_aggregate(crt_rpc_t *rpc, uint64_t agg_p1, uint64_t agg_p2)
             rc = wargs[t].rc;
     }
 
+    /* Fetch phase done; release the slot so the NEXT aggregate's VOS
+     * fan-out can start running on the now-idle xstreams while we do our
+     * bulk_transfer below. */
+    ABT_mutex_unlock(g_agg_fetch_mtx);
+    fetch_locked = false;
+
     DAOS_US("agg_fetch_end", 0, base_lo, (uint64_t)rc);
 
     if (rc != 0)
         goto cleanup;
 
-    /* One bulk_transfer PUT over the stitched buffer. */
+    /* One bulk_transfer PUT over the stitched buffer — runs on the main
+     * xstream (rpc->cr_ctx) which owns the Mercury class for the remote
+     * bulk handle. Cross-xstream per-chunk bulk is blocked by Mercury
+     * (HG rejects "different classes" for remote/local handles). */
     {
         d_iov_t     iov;
         d_sg_list_t sgl;
@@ -3386,6 +3446,14 @@ ds_obj_rw_aggregate(crt_rpc_t *rpc, uint64_t agg_p1, uint64_t agg_p2)
     DAOS_US("agg_bulk_end", 0, base_lo, (uint64_t)rc);
 
 cleanup:
+    /* If we errored out before releasing the fetch slot (e.g. from a
+     * pl_obj_place or bucket-overflow failure inside the critical
+     * section), release it now so a queued aggregate can proceed. */
+    if (fetch_locked) {
+        ABT_mutex_unlock(g_agg_fetch_mtx);
+        fetch_locked = false;
+    }
+    /* local_bulk is now per-target, freed in agg_tgt_worker_ult */
     if (pl_map)  pl_map_decref(pl_map);
     if (agg_buf) D_FREE(agg_buf);
     if (buckets) D_FREE(buckets);
