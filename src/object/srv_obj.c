@@ -3385,11 +3385,19 @@ ds_obj_rw_aggregate(crt_rpc_t *rpc, uint64_t agg_p1, uint64_t agg_p2,
         layout_v = ioc.ioc_layout_ver ? ioc.ioc_layout_ver : 2;
     }
 
-    /* Mark stage A's main work start (placement loop). agg_recv → here
-     * captures the setup overhead (parse, alloc, ioc_begin, pl_map_find).
-     * here → agg_fetch_begin captures the placement loop itself. */
+    /* agg_a_pre_mtx is the moment BEFORE we attempt to acquire the
+     * setup mutex. Time gap (agg_recv -> agg_a_pre_mtx) is parse +
+     * alloc + ioc_begin + pl_map_find: pure CPU work. */
+    DAOS_US("agg_a_pre_mtx", 0, base_lo, (uint64_t)chunk_count);
     agg_setup_mtx_ensure();
     ABT_mutex_lock(g_agg_setup_mtx);
+    /* agg_a_lock_acq fires the instant we own the A-mutex. Gap
+     * (agg_a_pre_mtx -> agg_a_lock_acq) is the A-mutex queue wait. */
+    DAOS_US("agg_a_lock_acq", 0, base_lo, (uint64_t)chunk_count);
+    /* Mark stage A's main work start (placement loop). Gap
+     * (agg_a_lock_acq -> agg_a_setup_done) ~= 0 (just bookkeeping).
+     * Gap (agg_a_setup_done -> agg_fetch_begin) is the placement
+     * loop itself (the actual stage-A work, mutex held). */
     DAOS_US("agg_a_setup_done", 0, base_lo, (uint64_t)chunk_count);
 
     /* dkey hash is the same for every chunk (same dkey on all per-chunk
@@ -3518,16 +3526,15 @@ ds_obj_rw_aggregate(crt_rpc_t *rpc, uint64_t agg_p1, uint64_t agg_p2,
         sgl.sg_nr_out  = 1;
         sgl.sg_iovs    = &iov;
 
-        /* Stage-C serialization: only one bulk_transfer at a time so
-         * each bulk gets full NIC bandwidth. Pipeline overlap remains
-         * because req(N).C overlaps with req(N+1).B and req(N+2).A. */
-        agg_bulk_mtx_ensure();
-        ABT_mutex_lock(g_agg_bulk_mtx);
+        /* C-mutex disabled: bulk_transfer runs concurrently across
+         * in-flight requests. Each request still has its own agg_buf
+         * (stage A allocates per-request), so no buffer-safety issue.
+         * Mercury / UCX may share NIC bandwidth across concurrent
+         * bulks, which becomes the new tradeoff to evaluate. */
         DAOS_US("agg_bulk_lock_acq", 0, base_lo, (uint64_t)total);
         rc = obj_bulk_transfer(rpc, CRT_BULK_PUT, false,
                                orw->orw_bulks.ca_arrays, NULL, NULL,
                                DAOS_HDL_INVAL, &sgl_ptr, 1, 1, NULL);
-        ABT_mutex_unlock(g_agg_bulk_mtx);
     }
     DAOS_US("agg_bulk_end", 0, base_lo, (uint64_t)rc);
 

@@ -1202,9 +1202,11 @@ dc_obj_shard_rw(struct dc_obj_shard *shard, enum obj_rpc_opc opc,
 		 * in-flight requests land on disjoint helpers (no same-helper
 		 * contention), and subsequent requests reuse helpers cleanly
 		 * after the previous request on that helper has retired. */
-		uint32_t       hidx = atomic_fetch_add_explicit(&g_nixl_agg_helper_rr, 1u,
-		                                                memory_order_relaxed)
-		                      % NIXL_AGG_NHELPERS;
+		/* All agg RPCs land on helper 0 to avoid cross-helper bulk_transfer.
+		 * The atomic counter is kept for telemetry only. */
+		(void)atomic_fetch_add_explicit(&g_nixl_agg_helper_rr, 1u, memory_order_relaxed);
+		(void)NIXL_AGG_NHELPERS;
+		uint32_t       hidx = 0;
 		(void)__daos_tls_nixl_agg_pack1;  /* no longer used for dispatch */
 		tgt_ep.ep_tag = NIXL_AGG_NTGT + hidx;   /* +2 added by daos_rpc_tag */
 	}
