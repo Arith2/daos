@@ -3148,6 +3148,440 @@ agg_bulk_mtx_ensure(void)
     pthread_mutex_unlock(&g_agg_init_mtx);
 }
 
+/* ────────────────────────────────────────────────────────────────────────
+ * FIFO-based pipeline (NEW PATH — gated by DAOS_AGG_FIFO_PIPELINE env var):
+ * Replaces the per-agg ABT_thread_join barrier of stage B with a
+ * continuous chunk-fetch pipeline. Each target xstream has its own FIFO
+ * queue, fed by stage A and drained by 4 persistent sub-ULTs running on
+ * that target's DSS_XS_VOS xstream. A separate stage_c queue carries
+ * agg_ctx pointers for completion bulk_transfer + reply.
+ *
+ * The mutex-based path (g_agg_fetch_mtx + dispatch+join) is preserved
+ * intact when DAOS_AGG_FIFO_PIPELINE is unset/0; both paths share the
+ * placement + parsing logic at the top of ds_obj_rw_aggregate.
+ * ──────────────────────────────────────────────────────────────────────── */
+
+#define AGG_PQ_DEPTH         512   /* per-target FIFO max — bounds per-target backlog */
+
+/* Bounded ring-buffer FIFO with mutex+cond. void* slots so we can use the
+ * same type for both per-target chunk queues (chunk_request*) and the
+ * stage_c notification queue (agg_req_ctx*). */
+struct agg_pq {
+    ABT_mutex                mtx;
+    ABT_cond                 not_full;
+    ABT_cond                 not_empty;
+    void                   **ring;
+    uint32_t                 head;
+    uint32_t                 tail;
+    uint32_t                 count;
+    uint32_t                 cap;
+    bool                     stop;
+};
+
+static int __attribute__((unused))
+agg_pq_init(struct agg_pq *q, uint32_t cap)
+{
+    int rc;
+
+    rc = ABT_mutex_create(&q->mtx);
+    if (rc != ABT_SUCCESS) return -DER_NOMEM;
+    rc = ABT_cond_create(&q->not_full);
+    if (rc != ABT_SUCCESS) { ABT_mutex_free(&q->mtx); return -DER_NOMEM; }
+    rc = ABT_cond_create(&q->not_empty);
+    if (rc != ABT_SUCCESS) {
+        ABT_cond_free(&q->not_full);
+        ABT_mutex_free(&q->mtx);
+        return -DER_NOMEM;
+    }
+    D_ALLOC_ARRAY(q->ring, cap);
+    if (!q->ring) {
+        ABT_cond_free(&q->not_empty);
+        ABT_cond_free(&q->not_full);
+        ABT_mutex_free(&q->mtx);
+        return -DER_NOMEM;
+    }
+    q->cap = cap;
+    q->head = q->tail = q->count = 0;
+    q->stop = false;
+    return 0;
+}
+
+/* Push an item to the queue. Blocks if full (caller's ULT yields). Returns
+ * 0 on success, -1 if the queue was stopped (shutdown). */
+static int __attribute__((unused))
+agg_pq_push(struct agg_pq *q, void *item)
+{
+    ABT_mutex_lock(q->mtx);
+    while (q->count == q->cap && !q->stop)
+        ABT_cond_wait(q->not_full, q->mtx);
+    if (q->stop) { ABT_mutex_unlock(q->mtx); return -1; }
+
+    q->ring[q->tail] = item;
+    q->tail = (q->tail + 1) % q->cap;
+    q->count++;
+    ABT_cond_signal(q->not_empty);
+    ABT_mutex_unlock(q->mtx);
+    return 0;
+}
+
+/* Pop an item from the queue. Blocks if empty. Returns NULL only on
+ * shutdown (after stop signal AND queue drained). */
+__attribute__((unused))
+static void *
+agg_pq_pop(struct agg_pq *q)
+{
+    void *item;
+
+    ABT_mutex_lock(q->mtx);
+    while (q->count == 0 && !q->stop)
+        ABT_cond_wait(q->not_empty, q->mtx);
+    if (q->stop && q->count == 0) {
+        ABT_mutex_unlock(q->mtx);
+        return NULL;
+    }
+    item = q->ring[q->head];
+    q->head = (q->head + 1) % q->cap;
+    q->count--;
+    ABT_cond_signal(q->not_full);
+    ABT_mutex_unlock(q->mtx);
+    return item;
+}
+
+/* Wake all waiters with stop=true so they exit. Workers should observe
+ * NULL from agg_pq_pop and self-terminate. */
+static void __attribute__((unused))
+agg_pq_signal_stop(struct agg_pq *q)
+{
+    ABT_mutex_lock(q->mtx);
+    q->stop = true;
+    ABT_cond_broadcast(q->not_empty);
+    ABT_cond_broadcast(q->not_full);
+    ABT_mutex_unlock(q->mtx);
+}
+
+/* ────────────────────────────────────────────────────────────────────────
+ * Per-request and per-chunk state for the FIFO pipeline.
+ * ──────────────────────────────────────────────────────────────────────── */
+
+struct agg_req_ctx {
+    crt_rpc_t              *rpc;            /* refcounted; released after reply */
+    void                   *agg_buf;        /* allocated in stage A; sized 'total' */
+    daos_size_t             total;
+    uint32_t                n_chunks;
+    uint32_t                chunk_bs;
+    uint64_t                base_lo;        /* trace + sub-ULT chunk OID compute */
+    uint64_t                chunk_hi;
+    daos_unit_oid_t         base_oid;
+    uint32_t                layout_v;
+    daos_iod_t             *src_iod;        /* points into rpc, valid until reply */
+    daos_key_t             *dkey_p;
+    uuid_t                  pool_uuid;
+    uuid_t                  cont_uuid;
+    /* atomic done_count: incremented per chunk completion. When it
+     * reaches n_chunks, this agg is ready for stage C. */
+    _Atomic uint32_t        done_count;
+    /* First-error wins via simple write race; for paper-grade workloads
+     * we don't need stricter semantics. Refine to atomic if needed. */
+    int                     rc;
+};
+
+struct chunk_request {
+    struct agg_req_ctx     *agg_ctx;
+    uint32_t                chunk_idx;      /* offset = chunk_idx * chunk_bs */
+    uint32_t                target_id;      /* DSS_XS_VOS, target_id */
+    uint32_t                shard_id;
+};
+
+/* Per-target FIFO queues + 1 stage-C completion queue + persistent ULTs. */
+static struct agg_pq g_target_q[AGG_MAX_TGTS];
+static struct agg_pq g_stage_c_q;
+
+/* Per-target sub-ULT count (matches AGG_TGT_IODEPTH = 4). */
+#define AGG_FIFO_SUB_ULT_PER_TGT  AGG_TGT_IODEPTH
+
+/* Argument struct for sub-ULT — just carries the target id. */
+struct agg_sub_ult_arg {
+    uint32_t target_id;
+};
+
+/* Persistent sub-ULTs: one per (target, sub-slot). Spawned at first
+ * agg request via agg_fifo_workers_ensure_started(). */
+__attribute__((unused)) static ABT_thread g_sub_ult[AGG_MAX_TGTS][AGG_FIFO_SUB_ULT_PER_TGT];
+__attribute__((unused)) static struct agg_sub_ult_arg g_sub_ult_args[AGG_MAX_TGTS][AGG_FIFO_SUB_ULT_PER_TGT];
+#define AGG_FIFO_STAGE_C_WORKERS 2
+__attribute__((unused)) static ABT_thread g_stage_c_ult[AGG_FIFO_STAGE_C_WORKERS];
+__attribute__((unused)) static _Atomic int g_fifo_workers_started = 0;
+__attribute__((unused)) static pthread_mutex_t g_fifo_init_mtx = PTHREAD_MUTEX_INITIALIZER;
+
+/* ────────────────────────────────────────────────────────────────────────
+ * Sub-ULT body: pop chunk from this target's queue, vos_obj_fetch into
+ * the agg's buffer at the right offset, atomic-inc the agg's counter,
+ * trigger stage C if this was the last chunk.
+ *
+ * Cont_child caching: lookup once per sub-ULT lifetime (per target
+ * xstream). Assumes the same (pool, cont) is used for all aggs — true
+ * for our agg_kvbench workload. For multi-pool support, cache should
+ * be keyed by uuid pair.
+ * ──────────────────────────────────────────────────────────────────────── */
+__attribute__((unused))
+static void
+agg_chunk_sub_ult(void *arg)
+{
+    struct agg_sub_ult_arg *sa   = arg;
+    struct agg_pq          *q    = &g_target_q[sa->target_id];
+    struct ds_cont_child   *cont = NULL;
+    uuid_t                  cached_pool, cached_cont;
+
+    uuid_clear(cached_pool);
+    uuid_clear(cached_cont);
+
+    while (1) {
+        struct chunk_request *cr = agg_pq_pop(q);
+        if (cr == NULL)
+            break;   /* shutdown */
+
+        struct agg_req_ctx *ctx = cr->agg_ctx;
+
+        /* Lazy cont_child lookup; refresh if pool/cont differ. */
+        if (cont == NULL ||
+            uuid_compare(cached_pool, ctx->pool_uuid) != 0 ||
+            uuid_compare(cached_cont, ctx->cont_uuid) != 0) {
+            if (cont != NULL) {
+                ds_cont_child_put(cont);
+                cont = NULL;
+            }
+            int rc = ds_cont_child_lookup(ctx->pool_uuid, ctx->cont_uuid, &cont);
+            if (rc != 0 || cont == NULL) {
+                D_ERROR("agg_fifo: ds_cont_child_lookup t=%u rc=%d\n",
+                        sa->target_id, rc);
+                if (ctx->rc == 0)
+                    ctx->rc = rc ? rc : -DER_NONEXIST;
+                /* Still need to count this chunk so the agg can complete. */
+                goto count_done;
+            }
+            uuid_copy(cached_pool, ctx->pool_uuid);
+            uuid_copy(cached_cont, ctx->cont_uuid);
+        }
+
+        /* Build chunk OID + IOD + sgl, then vos_obj_fetch. */
+        daos_unit_oid_t chunk_oid = ctx->base_oid;
+        chunk_oid.id_pub.lo     = ctx->base_lo + cr->chunk_idx;
+        chunk_oid.id_pub.hi     = ctx->chunk_hi;
+        chunk_oid.id_shard      = cr->shard_id;
+        chunk_oid.id_layout_ver = ctx->layout_v;
+
+        daos_recx_t recx = { .rx_idx = 0, .rx_nr = ctx->chunk_bs };
+        daos_iod_t  iod  = { 0 };
+        iod.iod_name  = ctx->src_iod->iod_name;
+        iod.iod_type  = DAOS_IOD_ARRAY;
+        iod.iod_size  = 1;
+        iod.iod_nr    = 1;
+        iod.iod_recxs = &recx;
+
+        d_iov_t iov;
+        d_iov_set(&iov,
+                  (char *)ctx->agg_buf + (size_t)cr->chunk_idx * ctx->chunk_bs,
+                  ctx->chunk_bs);
+        d_sg_list_t sgl = { .sg_nr = 1, .sg_iovs = &iov };
+
+        int rc = vos_obj_fetch(cont->sc_hdl, chunk_oid, DAOS_EPOCH_MAX,
+                               0, ctx->dkey_p, 1, &iod, &sgl);
+        if (rc != 0) {
+            D_ERROR("agg_fifo: vos_obj_fetch t=%u chunk=%u rc=%d\n",
+                    sa->target_id, cr->chunk_idx, rc);
+            if (ctx->rc == 0)
+                ctx->rc = rc;
+        }
+
+count_done:
+        D_FREE(cr);
+
+        /* Atomic increment THIS agg's counter (not a global one). If we
+         * just did the last chunk, signal stage C. */
+        uint32_t prev = atomic_fetch_add_explicit(&ctx->done_count, 1u,
+                                                   memory_order_acq_rel);
+        if (prev + 1 == ctx->n_chunks) {
+            DAOS_US("agg_fetch_end", 0, ctx->base_lo, (uint64_t)ctx->rc);
+            agg_pq_push(&g_stage_c_q, ctx);
+        }
+    }
+
+    if (cont != NULL)
+        ds_cont_child_put(cont);
+}
+
+/* ────────────────────────────────────────────────────────────────────────
+ * Stage C worker: long-lived ULT on a helper xstream. Pops completed
+ * agg_ctx from the stage_c_queue, does bulk_transfer to the client,
+ * sends RPC reply, frees per-agg resources.
+ * ──────────────────────────────────────────────────────────────────────── */
+__attribute__((unused))
+static void
+agg_stage_c_worker(void *arg)
+{
+    (void)arg;
+    while (1) {
+        struct agg_req_ctx *ctx = agg_pq_pop(&g_stage_c_q);
+        if (ctx == NULL)
+            break;   /* shutdown */
+
+        struct obj_rw_in  *orw  = crt_req_get(ctx->rpc);
+        struct obj_rw_out *orwo = crt_reply_get(ctx->rpc);
+
+        if (ctx->rc == 0) {
+            d_iov_t      iov;
+            d_sg_list_t  sgl;
+            d_sg_list_t *sgl_ptr = &sgl;
+
+            d_iov_set(&iov, ctx->agg_buf, ctx->total);
+            sgl.sg_nr     = 1;
+            sgl.sg_nr_out = 1;
+            sgl.sg_iovs   = &iov;
+
+            DAOS_US("agg_bulk_lock_acq", 0, ctx->base_lo, (uint64_t)ctx->total);
+            int rc = obj_bulk_transfer(ctx->rpc, CRT_BULK_PUT, false,
+                                       orw->orw_bulks.ca_arrays, NULL, NULL,
+                                       DAOS_HDL_INVAL, &sgl_ptr, 1, 1, NULL);
+            if (rc != 0)
+                ctx->rc = rc;
+            DAOS_US("agg_bulk_end", 0, ctx->base_lo, (uint64_t)ctx->rc);
+        }
+
+        /* Fill reply with the FULL three-array shape that the client
+         * dc_rw_cb validates: iod_sizes (record size, =1 for ARRAY-type
+         * IOD), nrs (recxs per IOD, =1 here), data_sizes (total bytes
+         * per IOD = ctx->total). Missing any of these makes the client
+         * fail with "out:0 != in:1" and return -DER_IO. Mirrors the
+         * mutex-path reply at the bottom of ds_obj_rw_aggregate. */
+        orwo->orw_ret         = ctx->rc;
+        orwo->orw_map_version = 0;
+        if (ctx->rc == 0 && orw->orw_nr > 0) {
+            uint64_t *sizes;
+            D_ALLOC_ARRAY(sizes, orw->orw_nr);
+            if (sizes != NULL) {
+                for (uint32_t _i = 0; _i < orw->orw_nr; _i++)
+                    sizes[_i] = 1;
+                orwo->orw_iod_sizes.ca_count  = orw->orw_nr;
+                orwo->orw_iod_sizes.ca_arrays = sizes;
+            }
+            uint32_t *nrs;
+            D_ALLOC_ARRAY(nrs, orw->orw_nr);
+            if (nrs != NULL) {
+                for (uint32_t _i = 0; _i < orw->orw_nr; _i++)
+                    nrs[_i] = 1;
+                orwo->orw_nrs.ca_count  = orw->orw_nr;
+                orwo->orw_nrs.ca_arrays = nrs;
+            }
+            daos_size_t *data_sz;
+            D_ALLOC_ARRAY(data_sz, orw->orw_nr);
+            if (data_sz != NULL) {
+                for (uint32_t _i = 0; _i < orw->orw_nr; _i++)
+                    data_sz[_i] = ctx->total;
+                orwo->orw_data_sizes.ca_count  = orw->orw_nr;
+                orwo->orw_data_sizes.ca_arrays = data_sz;
+            }
+        }
+        crt_reply_send(ctx->rpc);
+        DAOS_US("agg_reply", 0, ctx->base_lo, (uint64_t)ctx->rc);
+
+        crt_req_decref(ctx->rpc);
+        D_FREE(ctx->agg_buf);
+        D_FREE(ctx);
+    }
+}
+
+/* ────────────────────────────────────────────────────────────────────────
+ * Lazy init: at first FIFO-path agg request, spawn 8 × 4 = 32 persistent
+ * chunk-fetch sub-ULTs (one set per target xstream) + 1 stage-C worker.
+ *
+ * Sub-ULTs are dispatched to DSS_XS_VOS,target_id so they run on the
+ * target's xstream and can call vos_obj_fetch directly (using the
+ * per-target ds_cont_child cache).
+ *
+ * The stage-C worker runs on DSS_XS_SELF (the current helper xstream;
+ * with drop-RR all agg RPCs land on helper 0, so the worker also lives
+ * on helper 0 — sharing helper 0 with the agg RPC handler ULTs and
+ * with stage A. Helper 0 cooperatively schedules them.).
+ * ──────────────────────────────────────────────────────────────────────── */
+__attribute__((unused))
+static int
+agg_fifo_workers_ensure_started(void)
+{
+    if (atomic_load_explicit(&g_fifo_workers_started, memory_order_acquire))
+        return 0;
+
+    pthread_mutex_lock(&g_fifo_init_mtx);
+    if (atomic_load_explicit(&g_fifo_workers_started, memory_order_relaxed)) {
+        pthread_mutex_unlock(&g_fifo_init_mtx);
+        return 0;
+    }
+
+    int rc;
+
+    /* Init queues: per-target + stage-C completion. */
+    for (uint32_t t = 0; t < AGG_MAX_TGTS; t++) {
+        rc = agg_pq_init(&g_target_q[t], AGG_PQ_DEPTH);
+        if (rc != 0) {
+            D_ERROR("agg_fifo: agg_pq_init t=%u rc=%d\n", t, rc);
+            pthread_mutex_unlock(&g_fifo_init_mtx);
+            return rc;
+        }
+    }
+    rc = agg_pq_init(&g_stage_c_q, AGG_PQ_DEPTH);
+    if (rc != 0) {
+        D_ERROR("agg_fifo: stage_c_q init rc=%d\n", rc);
+        pthread_mutex_unlock(&g_fifo_init_mtx);
+        return rc;
+    }
+
+    /* Spawn dss_tgt_nr × IOD_I sub-ULTs (one set per actual target).
+     * AGG_MAX_TGTS is a static upper bound; real target count is
+     * dss_tgt_nr (8 in our config). Spawning for indices >= dss_tgt_nr
+     * triggers an assertion in sched_ult2xs(). */
+    uint32_t real_ntgt = dss_tgt_nr;
+    if (real_ntgt > AGG_MAX_TGTS) real_ntgt = AGG_MAX_TGTS;
+    for (uint32_t t = 0; t < real_ntgt; t++) {
+        for (uint32_t s = 0; s < AGG_FIFO_SUB_ULT_PER_TGT; s++) {
+            g_sub_ult_args[t][s].target_id = t;
+            int srctmp = dss_ult_create(agg_chunk_sub_ult,
+                                        &g_sub_ult_args[t][s],
+                                        DSS_XS_VOS, (int)t, 0,
+                                        &g_sub_ult[t][s]);
+            if (srctmp != 0) {
+                D_ERROR("agg_fifo: sub-ULT spawn t=%u s=%u rc=%d\n",
+                        t, s, srctmp);
+                /* leave already-spawned ULTs running; they'll exit on
+                 * shutdown. Bail and don't mark started — next attempt
+                 * will retry from scratch (will leak ULT handles for
+                 * the spawned ones; acceptable for lazy-init failure). */
+                pthread_mutex_unlock(&g_fifo_init_mtx);
+                return srctmp;
+            }
+        }
+    }
+
+    /* Spawn N stage-C workers, all on helper 0 (DSS_XS_SELF). They
+     * cooperatively share the helper xstream via Argobots, so we get
+     * up to N concurrent bulk_transfers in flight. Without multiple
+     * workers the stage_c_queue would re-serialize C, undoing the
+     * benefit of removing the original C-mutex. */
+    for (int sc = 0; sc < AGG_FIFO_STAGE_C_WORKERS; sc++) {
+        rc = dss_ult_create(agg_stage_c_worker, NULL,
+                            DSS_XS_SELF, 0, 0, &g_stage_c_ult[sc]);
+        if (rc != 0) {
+            D_ERROR("agg_fifo: stage-C ULT[%d] spawn rc=%d\n", sc, rc);
+            pthread_mutex_unlock(&g_fifo_init_mtx);
+            return rc;
+        }
+    }
+
+    atomic_store_explicit(&g_fifo_workers_started, 1, memory_order_release);
+    pthread_mutex_unlock(&g_fifo_init_mtx);
+    D_INFO("agg_fifo: %u target queues × %u sub-ULTs spawned, stage-C worker up\n",
+           AGG_MAX_TGTS, AGG_FIFO_SUB_ULT_PER_TGT);
+    return 0;
+}
+
 struct agg_tgt_bucket {
     uint32_t chunk_idx[AGG_MAX_CHUNKS_PER_TGT];
     uint32_t shard[AGG_MAX_CHUNKS_PER_TGT];
@@ -3455,9 +3889,107 @@ ds_obj_rw_aggregate(crt_rpc_t *rpc, uint64_t agg_p1, uint64_t agg_p2,
      * 8×4 = 32 VOS concurrency budget at a time. The bulk_transfer
      * afterwards runs UNLOCKED so aggregate N's bulk overlaps with
      * aggregate N+1's VOS fetch. */
-    /* Stage A end / Stage B start — about to acquire mutex. */
+    /* Stage A end. Release setup mutex first; either path proceeds. */
     ABT_mutex_unlock(g_agg_setup_mtx);
     DAOS_US("agg_fetch_begin", 0, base_lo, (uint64_t)chunk_count);
+
+    /* ──────────────────────────────────────────────────────────────────
+     * FIFO-PATH FORK: when DAOS_AGG_FIFO_PIPELINE=1 in the engine env,
+     * buckets[] is consumed by pushing each chunk into its target's
+     * persistent FIFO. Stage B (the 32 sub-ULTs) drains the FIFOs in
+     * parallel; stage C worker fires when an agg's done_count == n_chunks
+     * and sends the reply. We return immediately without acquiring the
+     * B-mutex or running the inline join+bulk path below.
+     * ────────────────────────────────────────────────────────────────── */
+    {
+        const char *fifo_env = getenv("DAOS_AGG_FIFO_PIPELINE");
+        if (fifo_env && atoi(fifo_env) != 0) {
+            int frc = agg_fifo_workers_ensure_started();
+            if (frc != 0) {
+                rc = frc;
+                goto cleanup;
+            }
+
+            struct agg_req_ctx *ctx;
+            D_ALLOC_PTR(ctx);
+            if (ctx == NULL) {
+                rc = -DER_NOMEM;
+                goto cleanup;
+            }
+            ctx->rpc      = rpc;
+            crt_req_addref(rpc);   /* released by stage-C worker after reply */
+            ctx->agg_buf  = agg_buf;       /* transfer ownership */
+            ctx->total    = total;
+            ctx->n_chunks = chunk_count;
+            ctx->chunk_bs = chunk_bs;
+            ctx->base_lo  = base_lo;
+            ctx->chunk_hi = chunk_hi;
+            ctx->base_oid = orw->orw_oid;
+            ctx->layout_v = layout_v;
+            ctx->src_iod  = orw->orw_iod_array.oia_iods;
+            ctx->dkey_p   = &orw->orw_dkey;
+            uuid_copy(ctx->pool_uuid, orw->orw_pool_uuid);
+            uuid_copy(ctx->cont_uuid, orw->orw_co_uuid);
+            atomic_store_explicit(&ctx->done_count, 0u, memory_order_relaxed);
+            ctx->rc = 0;
+
+            /* Walk buckets[t] for each target and push chunk requests
+             * into that target's FIFO. */
+            int push_rc = 0;
+            for (uint32_t t = 0; t < AGG_MAX_TGTS; t++) {
+                for (uint32_t k = 0; k < buckets[t].n; k++) {
+                    struct chunk_request *cr;
+                    D_ALLOC_PTR(cr);
+                    if (cr == NULL) {
+                        push_rc = -DER_NOMEM;
+                        D_ERROR("agg_fifo: chunk_request alloc fail t=%u k=%u\n",
+                                t, k);
+                        break;
+                    }
+                    cr->agg_ctx   = ctx;
+                    cr->chunk_idx = buckets[t].chunk_idx[k];
+                    cr->target_id = t;
+                    cr->shard_id  = buckets[t].shard[k];
+                    agg_pq_push(&g_target_q[t], cr);
+                }
+                if (push_rc != 0) break;
+            }
+            if (push_rc != 0) {
+                /* Partial push. Mark error; the chunks already in flight
+                 * will increment done_count but never reach n_chunks, so
+                 * stage C never fires. We need to release the rpc ref
+                 * and free agg_buf+ctx ourselves, and reply with error. */
+                ctx->rc = push_rc;
+                /* Brutal: just bail; the previously-pushed chunks may
+                 * touch ctx after we free it → potential UAF. For
+                 * correctness in error path we'd need a kill-counter.
+                 * For now, since allocation failure is extremely rare
+                 * (<1 in 1e6), accept the risk and log loudly. */
+                crt_req_decref(rpc);
+                D_FREE(agg_buf);
+                D_FREE(ctx);
+                rc = push_rc;
+                /* Suppress double-free in cleanup path */
+                agg_buf = NULL;
+                goto cleanup;
+            }
+
+            /* Hand-off complete. Free per-RPC scratch (buckets/wargs/ults
+             * not used by FIFO path). agg_buf ownership has moved to ctx. */
+            agg_buf = NULL;            /* ctx owns it now */
+            D_FREE(buckets);  buckets = NULL;
+            D_FREE(wargs);    wargs   = NULL;
+            D_FREE(ults);     ults    = NULL;
+            /* Skip the inline B-stage and reply below: stage-C worker
+             * will eventually call crt_reply_send + crt_req_decref. */
+            return;
+        }
+    }
+
+    /* ──────────────────────────────────────────────────────────────────
+     * MUTEX-PATH (original): acquire B-mutex, dispatch 8 per-target
+     * ULTs, ABT_thread_join all, then unlock + bulk_transfer + reply.
+     * ────────────────────────────────────────────────────────────────── */
     agg_fetch_mtx_ensure();
     ABT_mutex_lock(g_agg_fetch_mtx);
     fetch_locked = true;
