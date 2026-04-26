@@ -30,6 +30,8 @@
 #include <sys/mman.h>                    /* mmap / MAP_HUGETLB */
 #include <sys/stat.h>                    /* S_IFREG, etc. */
 
+#include "hashoid.h"                     /* HASHOID_FIXED_SALT, hashoid_oid_lo, hashoid_oid_hi_user — shared with NIXL client-side hashoid backend */
+
 /* dfs on-disk layout constants — mirrors client/dfs/dfs_internal.h */
 #define INODE_AKEY_NAME    "DFS_INODE"
 #define MODE_IDX           0
@@ -706,6 +708,40 @@ emulate_parallel_worker(void *varg)
 	return NULL;
 }
 
+/* ========================================================================
+ * HASHOID — raw hash-as-OID, no dentry, no open. Symmetric write/read.
+ *
+ * OID derivation is deterministic from iter alone (salted with a compile-time
+ * constant), so the OID set is identical regardless of thread/iodepth
+ * assignment — any (T,IOD) read config can find data written by any prior
+ * write with the same N.
+ * ======================================================================== */
+/* HASHOID_FIXED_SALT + hashoid_oid_lo + hashoid_oid_hi_user:
+ *   see hashoid.h (shared with NIXL client-side hashoid backend). */
+
+
+struct hashoid_worker_arg {
+	int                  tid;
+	int                  iodepth;
+	_Atomic int         *next_iter;
+	int                  total_iters;
+	size_t               io_size;
+	unsigned char       *src_buf;          /* write: filled; read: dest */
+	uuid_t               pool_uuid;
+	struct ds_cont_child *cont;
+	int                  is_read;          /* 0 = write, 1 = read */
+	int                  threads;          /* encoded in oid.hi for write/read match */
+	int                  epoch;            /* 0 for legacy one-shot; >0 for loop mode */
+	/* outputs */
+	int                  success;
+};
+
+/* hashoid_oid_lo / hashoid_oid_hi_user are provided by hashoid.h (see
+ * top-of-file include). Kept shared with NIXL client-side backend so
+ * an independent engine-side run and an independent client-side run
+ * encode (T, IOD, BS, iter) into OID identically. */
+
+
 static int fetch_one_ult(void *arg);
 
 /* dfs_open_local for READ: given a filename, resolve dentry → get child OID.
@@ -1090,6 +1126,275 @@ fetch_one_ult(void *arg)
 	return rc;
 }
 
+/* ========================================================================
+ * HASHOID rolling-window worker (replaces earlier batched version).
+ * Reuses worker_ring + signal_completion for edge-triggered completion.
+ *
+ * State machine per slot: HS_EMPTY ↔ HS_INFLIGHT (single active state —
+ * no dentry lookup, so no intermediate OPEN phase).
+ *
+ * Completion bitmap is uint64_t → iodepth cap 64.  For configs >64, drop
+ * back to batched or widen bitmap to two 64-bit words.
+ * ======================================================================== */
+enum hashoid_slot_state { HS_EMPTY = 0, HS_INFLIGHT };
+
+struct worker_ring64 {
+	_Atomic uint64_t completion_bits;
+	int              efd;
+};
+
+static inline void
+signal_completion64(struct worker_ring64 *r, uint32_t slot_id)
+{
+	uint64_t prev = atomic_fetch_or_explicit(&r->completion_bits,
+						 (uint64_t)1ull << slot_id,
+						 memory_order_release);
+	if (prev == 0) {
+		uint64_t one = 1;
+		ssize_t w = write(r->efd, &one, sizeof(one));
+		(void)w;
+	}
+}
+
+struct hashoid_slot_rw {
+	int                         iter;
+	enum hashoid_slot_state     state;
+	daos_obj_id_t               oid;
+	struct fetch_arg            fa;
+	ABT_thread                  ult;
+	uint32_t                    file_tgt;
+	uint32_t                    file_shard;
+	int                         is_read;
+	unsigned char              *io_buf;     /* per-slot buffer */
+	size_t                      io_size;
+	struct worker_ring64       *ring;
+	uint32_t                    slot_id;
+	uint64_t                    t_dispatch_us; /* CLOCK_MONOTONIC at ULT create */
+};
+
+static void
+hashoid_slot_wrap(void *v)
+{
+	struct hashoid_slot_rw *s = v;
+	if (s->is_read)
+		fetch_one_ult(&s->fa);
+	else
+		write_one_ult(&s->fa);
+	signal_completion64(s->ring, s->slot_id);
+}
+
+/* Claim next iter atomically, derive OID, resolve placement, dispatch ULT.
+ * Returns 1 if slot now INFLIGHT, 0 on work-exhausted or dispatch failure. */
+static int
+claim_and_dispatch_hashoid(struct hashoid_slot_rw *s,
+			   struct hashoid_worker_arg *w)
+{
+	int iter = atomic_fetch_add_explicit(w->next_iter, 1,
+					     memory_order_relaxed);
+	if (iter >= w->total_iters) { s->state = HS_EMPTY; return 0; }
+
+	s->iter = iter;
+	s->oid.lo = hashoid_oid_lo(iter);
+	s->oid.hi = hashoid_oid_hi_user(w->threads, w->iodepth, w->io_size);
+	int src = daos_obj_set_oid_by_class(&s->oid, DAOS_OT_ARRAY, OC_SX, 0);
+	if (src != 0) { s->state = HS_EMPTY; return 0; }
+
+	struct pl_map *pl = pl_map_find(w->pool_uuid, s->oid);
+	if (!pl) { s->state = HS_EMPTY; return 0; }
+	struct daos_obj_md md = {0};
+	md.omd_id  = s->oid;
+	md.omd_ver = 1;
+	struct pl_obj_layout *lay = NULL;
+	int prc = pl_obj_place(pl, 2, &md, 0, NULL, &lay);
+	pl_map_decref(pl);
+	if (prc != 0 || !lay) { s->state = HS_EMPTY; return 0; }
+	s->file_tgt   = lay->ol_shards[0].po_index;
+	s->file_shard = lay->ol_shards[0].po_shard;
+	pl_obj_layout_free(lay);
+
+	if (s->is_read) {
+		s->fa = (struct fetch_arg){
+			.cont          = w->cont,
+			.oid           = s->oid,
+			.id_shard      = s->file_shard,
+			.id_layout_ver = 2,
+			.dst           = s->io_buf,
+			.dst_size      = s->io_size,
+		};
+	} else {
+		s->fa = (struct fetch_arg){
+			.cont          = w->cont,
+			.oid           = s->oid,
+			.id_shard      = s->file_shard,
+			.id_layout_ver = 2,
+			.write_size    = s->io_size,
+			.src_buf       = s->io_buf,
+			.src_buf_size  = s->io_size,
+			.first_byte    = 0xEB,
+		};
+	}
+
+	{
+		struct timespec _ts;
+		clock_gettime(CLOCK_MONOTONIC, &_ts);
+		s->t_dispatch_us = (uint64_t)_ts.tv_sec * 1000000ULL + _ts.tv_nsec / 1000;
+	}
+
+	s->state = HS_INFLIGHT;
+	int rc = dss_ult_create(hashoid_slot_wrap, s,
+				DSS_XS_VOS, (int)s->file_tgt, 0, &s->ult);
+	if (rc) { s->state = HS_EMPTY; return 0; }
+	return 1;
+}
+
+static void *
+hashoid_rolling_worker(void *varg)
+{
+	struct hashoid_worker_arg *w = varg;
+	int iodepth = w->iodepth > 0 ? w->iodepth : 1;
+	if (iodepth > 64) iodepth = 64;   /* 64-bit bitmap */
+
+	struct hashoid_slot_rw *slots = calloc(iodepth, sizeof(*slots));
+	if (!slots) { D_ERROR("agg: hashoid_rolling calloc slots failed\n"); return NULL; }
+
+	struct worker_ring64 ring;
+	atomic_init(&ring.completion_bits, 0ull);
+	ring.efd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+	if (ring.efd < 0) { free(slots); return NULL; }
+
+	/* Per-slot I/O buffers (write src or read dst). Fill writes with a
+	 * constant pattern; reads just use as receive buffer. */
+	for (int j = 0; j < iodepth; ++j) {
+		slots[j].io_buf = malloc(w->io_size);
+		if (!slots[j].io_buf) {
+			D_ERROR("agg: hashoid_rolling slot[%d] buf alloc failed\n", j);
+			for (int k = 0; k < j; ++k) free(slots[k].io_buf);
+			close(ring.efd); free(slots); return NULL;
+		}
+		if (!w->is_read) memset(slots[j].io_buf, 0xEB, w->io_size);
+		slots[j].io_size = w->io_size;
+		slots[j].is_read = w->is_read;
+		slots[j].state   = HS_EMPTY;
+		slots[j].ring    = &ring;
+		slots[j].slot_id = (uint32_t)j;
+	}
+
+	/* Prime the pipeline */
+	int inflight = 0;
+	for (int j = 0; j < iodepth && !g_stop; ++j) {
+		if (claim_and_dispatch_hashoid(&slots[j], w)) inflight++;
+	}
+
+	/* Steady-state rolling drain */
+	while (inflight > 0 && !g_stop) {
+		uint64_t bits = atomic_exchange_explicit(&ring.completion_bits,
+							 0ull, memory_order_acquire);
+		if (bits == 0) {
+			struct pollfd pfd = { .fd = ring.efd, .events = POLLIN };
+			poll(&pfd, 1, 1);
+			uint64_t val;
+			ssize_t rr = read(ring.efd, &val, sizeof(val));
+			(void)rr;
+			continue;
+		}
+		while (bits) {
+			int j = __builtin_ctzll(bits);
+			bits &= bits - 1;
+
+			ABT_thread_free(&slots[j].ult);
+			if (slots[j].fa.rc == 0) {
+				w->success++;
+				struct timespec _ts;
+				clock_gettime(CLOCK_MONOTONIC, &_ts);
+				uint64_t _now_us = (uint64_t)_ts.tv_sec * 1000000ULL +
+						   _ts.tv_nsec / 1000;
+				uint64_t _io_us = (_now_us >= slots[j].t_dispatch_us)
+						? (_now_us - slots[j].t_dispatch_us) : 0;
+				D_INFO("agg: %s PAR_FILE epoch=%d %d,0,%lu\n",
+				       w->is_read ? "EMUHASHOID_R" : "EMUHASHOID",
+				       w->epoch, slots[j].iter, _io_us);
+			}
+			slots[j].state = HS_EMPTY;
+			inflight--;
+
+			if (claim_and_dispatch_hashoid(&slots[j], w)) inflight++;
+		}
+	}
+
+	for (int j = 0; j < iodepth; ++j) free(slots[j].io_buf);
+	close(ring.efd);
+	free(slots);
+	return NULL;
+}
+
+/* Run one hashoid phase (write or read) with the given params. Emits
+ * per-op PAR_FILE lines and a final DONE line, all tagged with `epoch`
+ * so callers (including loop-mode) can disambiguate their output.
+ * Used by both the one-shot handler (epoch=0) and the loop handler. */
+static void
+run_hashoid_once(struct ds_cont_child *cont, int T_h, int iod_h,
+		 int N_h, size_t sz_h, int is_read, int epoch)
+{
+	if (T_h < 1) T_h = 1;
+	if (iod_h < 1) iod_h = 1;
+	if (iod_h > 256) iod_h = 256;
+
+	const char *tag = is_read ? "EMUHASHOID_R" : "EMUHASHOID";
+	D_INFO("agg: %s begin epoch=%d T=%d iod=%d N=%d size=%zu\n",
+	       tag, epoch, T_h, iod_h, N_h, sz_h);
+
+	unsigned char *buf_h = malloc(sz_h);
+	if (!buf_h) {
+		D_ERROR("agg: %s buf alloc failed size=%zu\n", tag, sz_h);
+		return;
+	}
+	if (!is_read) memset(buf_h, 0xEB, sz_h);
+
+	_Atomic int next_h;
+	atomic_init(&next_h, 0);
+
+	struct hashoid_worker_arg *wa = calloc(T_h, sizeof(*wa));
+	pthread_t *th = calloc(T_h, sizeof(pthread_t));
+
+	struct timespec a0, a1;
+	clock_gettime(CLOCK_MONOTONIC, &a0);
+
+	uuid_t pu_h;
+	uuid_parse(AGG_POOL_UUID, pu_h);
+
+	for (int tid = 0; tid < T_h; ++tid) {
+		wa[tid].tid         = tid;
+		wa[tid].iodepth     = iod_h;
+		wa[tid].next_iter   = &next_h;
+		wa[tid].total_iters = N_h;
+		wa[tid].io_size     = sz_h;
+		wa[tid].src_buf     = buf_h;
+		uuid_copy(wa[tid].pool_uuid, pu_h);
+		wa[tid].cont        = cont;
+		wa[tid].is_read     = is_read;
+		wa[tid].threads     = T_h;
+		wa[tid].epoch       = epoch;
+		wa[tid].success     = 0;
+		pthread_create(&th[tid], NULL, hashoid_rolling_worker, &wa[tid]);
+	}
+	int total_ok = 0;
+	for (int tid = 0; tid < T_h; ++tid) {
+		pthread_join(th[tid], NULL);
+		total_ok += wa[tid].success;
+	}
+
+	clock_gettime(CLOCK_MONOTONIC, &a1);
+	uint64_t wus = (a1.tv_sec - a0.tv_sec) * 1000000ULL +
+		       (a1.tv_nsec - a0.tv_nsec) / 1000;
+	D_INFO("agg: %s DONE epoch=%d T=%d iod=%d N=%d success=%d wall_us=%lu\n",
+	       tag, epoch, T_h, iod_h, N_h, total_ok, wus);
+
+	free(wa);
+	free(th);
+	free(buf_h);
+}
+
+
 /* Search for a target OID across all objects on this target.  If found,
  * record id_shard and id_layout_ver back into fetch_arg so the caller can
  * do vos_obj_fetch with the right placement. */
@@ -1422,6 +1727,113 @@ bench_thread_fn(void *arg)
 			D_INFO("agg: SELFWRITE DONE success=%d/16\n", ok);
 			goto bench_done;
 		}
+
+
+		/* =============================================================
+		 * HASHOID — raw hash-as-OID. Symmetric write/read via deterministic
+		 * OID-from-iter. Env: AGG_EMULATE_THREADS/IODEPTH/N/SIZE.
+		 * Phase: "emulate_hashoid_write" or "emulate_hashoid_read".
+		 * ============================================================= */
+		int is_hashoid_write = (strcmp(phase_check, "emulate_hashoid_write") == 0);
+		int is_hashoid_read  = (strcmp(phase_check, "emulate_hashoid_read")  == 0);
+		if (is_hashoid_write || is_hashoid_read) {
+			int N_h = 1024;
+			const char *nnh = getenv("AGG_EMULATE_N");
+			if (nnh) N_h = atoi(nnh);
+
+			int T_h = 1;
+			const char *teh = getenv("AGG_EMULATE_THREADS");
+			if (teh) T_h = atoi(teh);
+
+			int iod_h = 1;
+			const char *iodh = getenv("AGG_EMULATE_IODEPTH");
+			if (iodh) iod_h = atoi(iodh);
+
+			size_t sz_h = 65536;
+			const char *szh = getenv("AGG_EMULATE_SIZE");
+			if (szh) sz_h = strtoull(szh, NULL, 10);
+
+			if (!cont) {
+				D_ERROR("agg: HASHOID cont unavailable\n");
+				goto bench_done;
+			}
+			run_hashoid_once(cont, T_h, iod_h, N_h, sz_h, is_hashoid_read, 0);
+			goto bench_done;
+		}
+
+
+		/* =============================================================
+		 * LOOP — keep bench_thread_fn alive and dispatch many hashoid
+		 * phases from per-request files, so a single engine process can
+		 * sweep (T, IOD, BS) × {write, read} without restart.
+		 *
+		 * Trigger: /tmp/agg_phase contains "loop".
+		 * Per request: /tmp/agg_bench_request, key=value lines:
+		 *   phase=emulate_hashoid_write|emulate_hashoid_read|exit
+		 *   T=<int>   IOD=<int>   N=<int>   BS=<bytes>
+		 * Engine polls (100 ms) for the request file, reads it, unlinks
+		 * it, runs the phase tagged with an incrementing epoch, and loops.
+		 * phase=exit leaves the loop cleanly.
+		 * ============================================================= */
+		if (strcmp(phase_check, "loop") == 0) {
+			if (!cont) {
+				D_ERROR("agg: LOOP cont unavailable\n");
+				goto bench_done;
+			}
+			D_INFO("agg: LOOP entering loop mode — polling /tmp/agg_bench_request\n");
+			int epoch_counter = 0;
+			while (!g_stop) {
+				FILE *rf = NULL;
+				while (!g_stop) {
+					rf = fopen("/tmp/agg_bench_request", "r");
+					if (rf) break;
+					usleep(100000); /* 100 ms */
+				}
+				if (!rf) break;
+
+				char lphase[64] = {0};
+				int T = 1, IOD = 1, N_req = 1024;
+				size_t BS = 65536;
+				char line[256];
+				while (fgets(line, sizeof(line), rf)) {
+					char *eq = strchr(line, '=');
+					if (!eq) continue;
+					*eq = 0;
+					char *key = line;
+					char *val = eq + 1;
+					char *nl = strchr(val, '\n');
+					if (nl) *nl = 0;
+					if (!strcmp(key, "phase")) {
+						strncpy(lphase, val, sizeof(lphase) - 1);
+						lphase[sizeof(lphase) - 1] = 0;
+					} else if (!strcmp(key, "T"))   { T     = atoi(val); }
+					  else if (!strcmp(key, "IOD")) { IOD   = atoi(val); }
+					  else if (!strcmp(key, "N"))   { N_req = atoi(val); }
+					  else if (!strcmp(key, "BS"))  { BS    = strtoull(val, NULL, 10); }
+				}
+				fclose(rf);
+				unlink("/tmp/agg_bench_request");
+
+				epoch_counter++;
+				D_INFO("agg: LOOP got epoch=%d phase=%s T=%d IOD=%d N=%d BS=%zu\n",
+				       epoch_counter, lphase, T, IOD, N_req, BS);
+
+				if (!strcmp(lphase, "exit")) {
+					D_INFO("agg: LOOP exit requested — leaving loop\n");
+					break;
+				}
+				int is_read = -1;
+				if      (!strcmp(lphase, "emulate_hashoid_write")) is_read = 0;
+				else if (!strcmp(lphase, "emulate_hashoid_read"))  is_read = 1;
+				if (is_read < 0) {
+					D_ERROR("agg: LOOP unknown phase '%s' — skipping\n", lphase);
+					continue;
+				}
+				run_hashoid_once(cont, T, IOD, N_req, BS, is_read, epoch_counter);
+			}
+			goto bench_done;
+		}
+
 
 		/* =============================================================
 		 * EMULATE — full local emulation of dfs_open + dfs_write.

@@ -23,6 +23,12 @@
 #include "obj_internal.h"
 #include "daos/daos_nixl_req_id.h"
 
+#include <stdatomic.h>
+/* Strict round-robin counter for NIXL agg helper dispatch.
+ * Replaces the hash-based dispatch, which collapsed to a single helper
+ * when the layered hashoid encoding zeroed the low 16 bits of agg_oid.lo. */
+static _Atomic uint32_t g_nixl_agg_helper_rr = 0;
+
 /* NIXL request-ID + aggregate recipe plumbing. All via thread-local
  * storage set by the NIXL plugin and consumed by obj_shard_rw_prep
  * below. See include/daos/daos_nixl_req_id.h for the full design.
@@ -1191,10 +1197,15 @@ dc_obj_shard_rw(struct dc_obj_shard *shard, enum obj_rpc_opc opc,
 		 * config (daos_server_*.yml), update these constants. */
 		const uint32_t NIXL_AGG_NTGT     = 8;
 		const uint32_t NIXL_AGG_NHELPERS = 4;
-		uint64_t       mix               = shard->do_id.id_pub.lo
-		                                 ^ shard->do_id.id_pub.hi
-		                                 ^ __daos_tls_nixl_agg_pack1;
-		uint32_t       hidx = (uint32_t)(mix % NIXL_AGG_NHELPERS);
+		/* Strict round-robin: each consecutive agg RPC lands on the
+		 * next helper xstream. With PIPE=4 + 4 helpers, the first 4
+		 * in-flight requests land on disjoint helpers (no same-helper
+		 * contention), and subsequent requests reuse helpers cleanly
+		 * after the previous request on that helper has retired. */
+		uint32_t       hidx = atomic_fetch_add_explicit(&g_nixl_agg_helper_rr, 1u,
+		                                                memory_order_relaxed)
+		                      % NIXL_AGG_NHELPERS;
+		(void)__daos_tls_nixl_agg_pack1;  /* no longer used for dispatch */
 		tgt_ep.ep_tag = NIXL_AGG_NTGT + hidx;   /* +2 added by daos_rpc_tag */
 	}
 	rw_args.tgt_ep = tgt_ep;

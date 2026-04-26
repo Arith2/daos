@@ -3111,6 +3111,43 @@ agg_fetch_mtx_ensure(void)
     pthread_mutex_unlock(&g_agg_init_mtx);
 }
 
+/* Stage-C serialization: ensures only one bulk_transfer per server is on
+ * the wire at a time. With one shared NIC the concurrent-bulk path was
+ * NIC-bandwidth-bound; serializing stage C lets each bulk run at the
+ * single-stream peak (~12.5 GB/s) instead of the contended share (~3 GB/s
+ * with PIPE=4). Pipeline still overlaps stage C of req(N) with stage B
+ * of req(N+1) and stage A of req(N+2). */
+static ABT_mutex g_agg_bulk_mtx = ABT_MUTEX_NULL;
+
+/* Stage-A serialization: only one request in stage A (placement +
+ * allocation) at a time. Removes the p99 tail caused by multiple A's
+ * racing on the memory allocator and any same-helper A/C contention
+ * on Argobots scheduling. Throughput is unchanged (A < C, queue forms
+ * harmlessly at A) but the per-request profile becomes deterministic. */
+static ABT_mutex g_agg_setup_mtx = ABT_MUTEX_NULL;
+
+static inline void
+agg_setup_mtx_ensure(void)
+{
+    if (g_agg_setup_mtx != ABT_MUTEX_NULL)
+        return;
+    pthread_mutex_lock(&g_agg_init_mtx);
+    if (g_agg_setup_mtx == ABT_MUTEX_NULL)
+        ABT_mutex_create(&g_agg_setup_mtx);
+    pthread_mutex_unlock(&g_agg_init_mtx);
+}
+
+static inline void
+agg_bulk_mtx_ensure(void)
+{
+    if (g_agg_bulk_mtx != ABT_MUTEX_NULL)
+        return;
+    pthread_mutex_lock(&g_agg_init_mtx);
+    if (g_agg_bulk_mtx == ABT_MUTEX_NULL)
+        ABT_mutex_create(&g_agg_bulk_mtx);
+    pthread_mutex_unlock(&g_agg_init_mtx);
+}
+
 struct agg_tgt_bucket {
     uint32_t chunk_idx[AGG_MAX_CHUNKS_PER_TGT];
     uint32_t shard[AGG_MAX_CHUNKS_PER_TGT];
@@ -3348,7 +3385,12 @@ ds_obj_rw_aggregate(crt_rpc_t *rpc, uint64_t agg_p1, uint64_t agg_p2,
         layout_v = ioc.ioc_layout_ver ? ioc.ioc_layout_ver : 2;
     }
 
-    DAOS_US("agg_fetch_begin", 0, base_lo, (uint64_t)chunk_count);
+    /* Mark stage A's main work start (placement loop). agg_recv → here
+     * captures the setup overhead (parse, alloc, ioc_begin, pl_map_find).
+     * here → agg_fetch_begin captures the placement loop itself. */
+    agg_setup_mtx_ensure();
+    ABT_mutex_lock(g_agg_setup_mtx);
+    DAOS_US("agg_a_setup_done", 0, base_lo, (uint64_t)chunk_count);
 
     /* dkey hash is the same for every chunk (same dkey on all per-chunk
      * writes), so compute once and reuse. Note: the hash depends on the
@@ -3405,9 +3447,14 @@ ds_obj_rw_aggregate(crt_rpc_t *rpc, uint64_t agg_p1, uint64_t agg_p2,
      * 8×4 = 32 VOS concurrency budget at a time. The bulk_transfer
      * afterwards runs UNLOCKED so aggregate N's bulk overlaps with
      * aggregate N+1's VOS fetch. */
+    /* Stage A end / Stage B start — about to acquire mutex. */
+    ABT_mutex_unlock(g_agg_setup_mtx);
+    DAOS_US("agg_fetch_begin", 0, base_lo, (uint64_t)chunk_count);
     agg_fetch_mtx_ensure();
     ABT_mutex_lock(g_agg_fetch_mtx);
     fetch_locked = true;
+    /* After mutex acquired (mutex wait time = agg_fetch_begin → here). */
+    DAOS_US("agg_b_lock_acq", 0, base_lo, (uint64_t)chunk_count);
 
     /* Dispatch one ULT per non-empty target on DSS_XS_VOS,tgt_id. */
     for (uint32_t t = 0; t < AGG_MAX_TGTS; t++) {
@@ -3470,9 +3517,17 @@ ds_obj_rw_aggregate(crt_rpc_t *rpc, uint64_t agg_p1, uint64_t agg_p2,
         sgl.sg_nr      = 1;
         sgl.sg_nr_out  = 1;
         sgl.sg_iovs    = &iov;
+
+        /* Stage-C serialization: only one bulk_transfer at a time so
+         * each bulk gets full NIC bandwidth. Pipeline overlap remains
+         * because req(N).C overlaps with req(N+1).B and req(N+2).A. */
+        agg_bulk_mtx_ensure();
+        ABT_mutex_lock(g_agg_bulk_mtx);
+        DAOS_US("agg_bulk_lock_acq", 0, base_lo, (uint64_t)total);
         rc = obj_bulk_transfer(rpc, CRT_BULK_PUT, false,
                                orw->orw_bulks.ca_arrays, NULL, NULL,
                                DAOS_HDL_INVAL, &sgl_ptr, 1, 1, NULL);
+        ABT_mutex_unlock(g_agg_bulk_mtx);
     }
     DAOS_US("agg_bulk_end", 0, base_lo, (uint64_t)rc);
 
