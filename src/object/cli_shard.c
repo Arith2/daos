@@ -1202,11 +1202,13 @@ dc_obj_shard_rw(struct dc_obj_shard *shard, enum obj_rpc_opc opc,
 		 * in-flight requests land on disjoint helpers (no same-helper
 		 * contention), and subsequent requests reuse helpers cleanly
 		 * after the previous request on that helper has retired. */
-		/* All agg RPCs land on helper 0 to avoid cross-helper bulk_transfer.
-		 * The atomic counter is kept for telemetry only. */
-		(void)atomic_fetch_add_explicit(&g_nixl_agg_helper_rr, 1u, memory_order_relaxed);
-		(void)NIXL_AGG_NHELPERS;
-		uint32_t       hidx = 0;
+		/* RR ingress across helpers 0..NHELPERS-1: each agg RPC lands on
+		 * a different helper Mercury context. Stage-C work is routed back
+		 * to the SAME helper via per-helper g_stage_c_q (see srv_obj.c),
+		 * so bulk_transfer always uses the matching cr_ctx. */
+		uint32_t       rr_seq = atomic_fetch_add_explicit(&g_nixl_agg_helper_rr,
+				1u, memory_order_relaxed);
+		uint32_t       hidx   = rr_seq % NIXL_AGG_NHELPERS;
 		(void)__daos_tls_nixl_agg_pack1;  /* no longer used for dispatch */
 		tgt_ep.ep_tag = NIXL_AGG_NTGT + hidx;   /* +2 added by daos_rpc_tag */
 	}

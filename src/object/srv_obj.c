@@ -3280,6 +3280,10 @@ struct agg_req_ctx {
     /* atomic done_count: incremented per chunk completion. When it
      * reaches n_chunks, this agg is ready for stage C. */
     _Atomic uint32_t        done_count;
+    /* Helper xstream that ingested the RPC (0..AGG_NHELPERS-1). The
+     * matching per-helper stage-C worker handles bulk_transfer so the
+     * Mercury context is local. */
+    int                     ingress_helper_idx;
     /* First-error wins via simple write race; for paper-grade workloads
      * we don't need stricter semantics. Refine to atomic if needed. */
     int                     rc;
@@ -3292,9 +3296,16 @@ struct chunk_request {
     uint32_t                shard_id;
 };
 
-/* Per-target FIFO queues + 1 stage-C completion queue + persistent ULTs. */
+/* Per-target FIFO queues + per-helper stage-C completion queues. */
 static struct agg_pq g_target_q[AGG_MAX_TGTS];
-static struct agg_pq g_stage_c_q;
+
+/* Helper layout (must match cli_shard.c constants):
+ *   sys_xs=3, targets=8, helpers=4 → helper xs_id ∈ [11, 15).
+ * AGG_NHELPERS is the per-engine helper count and the size of the
+ * stage-C worker pool. */
+#define AGG_NHELPERS              4
+#define AGG_HELPER_FIRST_XS_ID    11
+static struct agg_pq g_stage_c_q[AGG_NHELPERS];
 
 /* Per-target sub-ULT count (matches AGG_TGT_IODEPTH = 4). */
 #define AGG_FIFO_SUB_ULT_PER_TGT  AGG_TGT_IODEPTH
@@ -3308,8 +3319,7 @@ struct agg_sub_ult_arg {
  * agg request via agg_fifo_workers_ensure_started(). */
 __attribute__((unused)) static ABT_thread g_sub_ult[AGG_MAX_TGTS][AGG_FIFO_SUB_ULT_PER_TGT];
 __attribute__((unused)) static struct agg_sub_ult_arg g_sub_ult_args[AGG_MAX_TGTS][AGG_FIFO_SUB_ULT_PER_TGT];
-#define AGG_FIFO_STAGE_C_WORKERS 2
-__attribute__((unused)) static ABT_thread g_stage_c_ult[AGG_FIFO_STAGE_C_WORKERS];
+__attribute__((unused)) static ABT_thread g_stage_c_ult[AGG_NHELPERS];
 __attribute__((unused)) static _Atomic int g_fifo_workers_started = 0;
 __attribute__((unused)) static pthread_mutex_t g_fifo_init_mtx = PTHREAD_MUTEX_INITIALIZER;
 
@@ -3402,7 +3412,7 @@ count_done:
                                                    memory_order_acq_rel);
         if (prev + 1 == ctx->n_chunks) {
             DAOS_US("agg_fetch_end", 0, ctx->base_lo, (uint64_t)ctx->rc);
-            agg_pq_push(&g_stage_c_q, ctx);
+            agg_pq_push(&g_stage_c_q[ctx->ingress_helper_idx], ctx);
         }
     }
 
@@ -3419,9 +3429,10 @@ __attribute__((unused))
 static void
 agg_stage_c_worker(void *arg)
 {
-    (void)arg;
+    int helper_idx = (int)(intptr_t)arg;
+    D_ASSERT(helper_idx >= 0 && helper_idx < AGG_NHELPERS);
     while (1) {
-        struct agg_req_ctx *ctx = agg_pq_pop(&g_stage_c_q);
+        struct agg_req_ctx *ctx = agg_pq_pop(&g_stage_c_q[helper_idx]);
         if (ctx == NULL)
             break;   /* shutdown */
 
@@ -3527,11 +3538,13 @@ agg_fifo_workers_ensure_started(void)
             return rc;
         }
     }
-    rc = agg_pq_init(&g_stage_c_q, AGG_PQ_DEPTH);
-    if (rc != 0) {
-        D_ERROR("agg_fifo: stage_c_q init rc=%d\n", rc);
-        pthread_mutex_unlock(&g_fifo_init_mtx);
-        return rc;
+    for (int h = 0; h < AGG_NHELPERS; h++) {
+        rc = agg_pq_init(&g_stage_c_q[h], AGG_PQ_DEPTH);
+        if (rc != 0) {
+            D_ERROR("agg_fifo: stage_c_q[%d] init rc=%d\n", h, rc);
+            pthread_mutex_unlock(&g_fifo_init_mtx);
+            return rc;
+        }
     }
 
     /* Spawn dss_tgt_nr × IOD_I sub-ULTs (one set per actual target).
@@ -3560,16 +3573,16 @@ agg_fifo_workers_ensure_started(void)
         }
     }
 
-    /* Spawn N stage-C workers, all on helper 0 (DSS_XS_SELF). They
-     * cooperatively share the helper xstream via Argobots, so we get
-     * up to N concurrent bulk_transfers in flight. Without multiple
-     * workers the stage_c_queue would re-serialize C, undoing the
-     * benefit of removing the original C-mutex. */
-    for (int sc = 0; sc < AGG_FIFO_STAGE_C_WORKERS; sc++) {
-        rc = dss_ult_create(agg_stage_c_worker, NULL,
-                            DSS_XS_SELF, 0, 0, &g_stage_c_ult[sc]);
+    /* Spawn one stage-C worker per helper, each pinned to helper h via
+     * DSS_XS_OFFLOAD,h. With nr_xs_helpers=4 and helper_pool, this maps
+     * to xs_id = sys_xs_nr + tgt_nr + h = 10..13 (see sched_ult2xs).
+     * Each worker only pops from g_stage_c_q[h], so bulk_transfer for
+     * RPCs ingested on helper h runs on helper h's Mercury context. */
+    for (int h = 0; h < AGG_NHELPERS; h++) {
+        rc = dss_ult_create(agg_stage_c_worker, (void *)(intptr_t)h,
+                            DSS_XS_OFFLOAD, h, 0, &g_stage_c_ult[h]);
         if (rc != 0) {
-            D_ERROR("agg_fifo: stage-C ULT[%d] spawn rc=%d\n", sc, rc);
+            D_ERROR("agg_fifo: stage-C ULT[h=%d] spawn rc=%d\n", h, rc);
             pthread_mutex_unlock(&g_fifo_init_mtx);
             return rc;
         }
@@ -3577,8 +3590,8 @@ agg_fifo_workers_ensure_started(void)
 
     atomic_store_explicit(&g_fifo_workers_started, 1, memory_order_release);
     pthread_mutex_unlock(&g_fifo_init_mtx);
-    D_INFO("agg_fifo: %u target queues × %u sub-ULTs spawned, stage-C worker up\n",
-           AGG_MAX_TGTS, AGG_FIFO_SUB_ULT_PER_TGT);
+    D_INFO("agg_fifo: %u tgt-q × %u sub-ULTs + %d helper-q × 1 stage-C ULT spawned\n",
+           AGG_MAX_TGTS, AGG_FIFO_SUB_ULT_PER_TGT, AGG_NHELPERS);
     return 0;
 }
 
@@ -3932,6 +3945,18 @@ ds_obj_rw_aggregate(crt_rpc_t *rpc, uint64_t agg_p1, uint64_t agg_p2,
             uuid_copy(ctx->cont_uuid, orw->orw_co_uuid);
             atomic_store_explicit(&ctx->done_count, 0u, memory_order_relaxed);
             ctx->rc = 0;
+            {
+                int my_xs = dss_get_module_info()->dmi_xs_id;
+                int hidx  = my_xs - AGG_HELPER_FIRST_XS_ID;
+                if (hidx < 0 || hidx >= AGG_NHELPERS) {
+                    D_ERROR("agg_fifo: stage A on non-helper xs_id=%d "
+                            "(expected %d..%d); routing to helper 0\n",
+                            my_xs, AGG_HELPER_FIRST_XS_ID,
+                            AGG_HELPER_FIRST_XS_ID + AGG_NHELPERS - 1);
+                    hidx = 0;
+                }
+                ctx->ingress_helper_idx = hidx;
+            }
 
             /* Walk buckets[t] for each target and push chunk requests
              * into that target's FIFO. */
